@@ -1,0 +1,693 @@
+"""AI-first pre-trade risk analysis normalized into the discipline contract."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from datetime import datetime
+from typing import Any, Callable, Optional
+
+from peakzig.core.schemas.trading_discipline import TradeCandidate
+from peakzig.core.services.analysis_service import AnalysisService
+from peakzig.core.services.trading_discipline_service import TradingDisciplineService
+from peakzig.core.services.trading_risk_template_service import TradingRiskTemplateService
+from peakzig.core.utils.sniper_points import parse_sniper_value
+
+
+ETF_PREFIXES = ("51", "52", "56", "58", "15", "16", "18")
+BUY_ACTIONS = {"buy", "add"}
+SELL_ACTIONS = {"reduce", "sell", "avoid"}
+EMOTION_LABELS = {
+    "neutral": "未选择",
+    "calm": "平静",
+    "anxious": "焦虑",
+    "fomo": "怕错过/追涨冲动",
+    "revenge": "报复性交易",
+    "overconfident": "过度自信",
+    "fatigued": "疲劳",
+}
+
+
+class TradingRiskAnalysisError(RuntimeError):
+    """Raised when the upstream stock analysis cannot produce a result."""
+
+
+class TradingRiskAnalysisService:
+    def __init__(
+        self,
+        *,
+        analysis_service: Optional[AnalysisService] = None,
+        discipline_service: Optional[TradingDisciplineService] = None,
+        template_service: Optional[TradingRiskTemplateService] = None,
+        now_provider: Optional[Callable[[], datetime]] = None,
+    ) -> None:
+        self.analysis_service = analysis_service or AnalysisService()
+        self.discipline_service = discipline_service or TradingDisciplineService()
+        self.template_service = template_service or TradingRiskTemplateService()
+        self.now_provider = now_provider or datetime.now
+
+    def analyze(
+        self,
+        *,
+        stock_code: str,
+        sector: Optional[str],
+        holding_period: str,
+        emotion_state: str,
+    ) -> dict[str, Any]:
+        normalized_code = str(stock_code or "").strip().upper()
+        template = self.template_service.get_template()
+        template_prompt = {
+            "name": template["name"],
+            "decision_instruction": template["decision_instruction"],
+            "buy_score_threshold": template["buy_score_threshold"],
+            "watch_score_threshold": template["watch_score_threshold"],
+            "sections": [
+                {
+                    "key": section["key"],
+                    "title": section["title"],
+                    "instruction": section["instruction"],
+                    "weight": section["weight"],
+                }
+                for section in template["sections"]
+                if section.get("enabled")
+            ],
+        }
+        analysis = self.analysis_service.analyze_stock(
+            normalized_code,
+            report_type="detailed",
+            force_refresh=True,
+            send_notification=False,
+            analysis_phase="auto",
+            query_source="trading_risk",
+            portfolio_context={
+                "risk_report_template": template_prompt,
+                "trade_risk_context": {
+                    "sector": self._text(sector),
+                    "holding_period": holding_period,
+                    "emotion_state": emotion_state,
+                },
+            },
+            force_agent=True,
+        )
+        if not analysis:
+            reason = getattr(self.analysis_service, "last_error", None) or "智能体未返回可用分析结果"
+            raise TradingRiskAnalysisError(reason)
+
+        report = self._mapping(analysis.get("report"))
+        meta = self._mapping(report.get("meta"))
+        summary = self._mapping(report.get("summary"))
+        strategy = self._mapping(report.get("strategy"))
+        details = self._mapping(report.get("details"))
+        dashboard = self._mapping(report.get("dashboard"))
+        core = self._mapping(dashboard.get("core_conclusion"))
+        intelligence = self._mapping(dashboard.get("intelligence"))
+        battle_plan = self._mapping(dashboard.get("battle_plan"))
+        position_strategy = self._mapping(battle_plan.get("position_strategy"))
+        phase_decision = self._mapping(dashboard.get("phase_decision"))
+        phase_context = self._mapping(phase_decision.get("phase_context")) or self._mapping(meta.get("market_phase_summary"))
+        signal_attribution = self._mapping(dashboard.get("signal_attribution"))
+        data_perspective = self._mapping(dashboard.get("data_perspective"))
+
+        raw_action = self._text(summary.get("action")) or self._text(summary.get("operation_advice"))
+        model_action = self._normalize_action(raw_action)
+        current_price = self._positive_number(meta.get("current_price"))
+        entry_raw = strategy.get("ideal_buy")
+        entry_low, entry_high = self._price_range(entry_raw)
+        entry_price = parse_sniper_value(entry_raw) or entry_low or current_price
+        stop_loss = parse_sniper_value(strategy.get("stop_loss"))
+        take_profit = parse_sniper_value(strategy.get("take_profit"))
+
+        immediate_action = self._text(phase_decision.get("immediate_action"))
+        risk_alerts = self._text_list(intelligence.get("risk_alerts"))
+        catalysts = self._text_list(intelligence.get("positive_catalysts"))
+        watch_conditions = self._text_list(phase_decision.get("watch_conditions"))
+        checklist = self._text_list(battle_plan.get("action_checklist"))
+        entry_signal = self._entry_signal(
+            model_action=model_action,
+            entry_price=entry_price,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            immediate_action=immediate_action,
+            technical_text=" ".join(
+                self._text(value)
+                for value in (
+                    details.get("technical_analysis"),
+                    details.get("ma_analysis"),
+                    details.get("volume_analysis"),
+                )
+                if self._text(value)
+            ),
+        )
+        timing = self._timing_decision(
+            now=self.now_provider(),
+            phase_context=phase_context,
+            change_pct=self._number(meta.get("change_pct")),
+            entry_signal=entry_signal,
+            model_action=model_action,
+        )
+
+        score = self._number(summary.get("sentiment_score")) or 50.0
+        ai_position_pct, ai_position_text = self._position_pct(
+            position_strategy.get("suggested_position"),
+            model_action=model_action,
+            score=score,
+        )
+        confidence_text = self._text(summary.get("confidence_level")) or self._text(core.get("confidence_level")) or "中"
+        confidence = self._confidence(confidence_text)
+        data_quality = self._data_quality(
+            current_price=current_price,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            technical=details.get("technical_analysis"),
+            news=details.get("news_summary"),
+        )
+        candidate_action = model_action if model_action in BUY_ACTIONS else "watch"
+        invalidation = (
+            self._text(position_strategy.get("risk_control"))
+            or self._text(details.get("risk_warning"))
+            or (f"有效跌破止损价 {stop_loss:.2f}" if stop_loss else "入场逻辑或消息催化失效")
+        )
+        stock_name = self._text(analysis.get("stock_name")) or normalized_code
+        source_payload = {
+            "query_id": analysis.get("query_id"),
+            "model_action": model_action,
+            "entry_signal": entry_signal,
+            "ai_position_pct": ai_position_pct,
+            "news_risks": risk_alerts[:8],
+            "emotion_state": emotion_state,
+            "risk_report_template_version": template["version"],
+        }
+        candidate = TradeCandidate(
+            stock_code=normalized_code,
+            stock_name=stock_name,
+            market="cn",
+            sector=self._text(sector),
+            action=candidate_action,
+            entry_price=entry_price,
+            entry_low=entry_low,
+            entry_high=entry_high,
+            stop_loss=stop_loss,
+            target_price=take_profit,
+            invalidation=invalidation,
+            holding_period=holding_period,
+            requested_position_pct=ai_position_pct,
+            lot_size=100,
+            data_quality_level=data_quality,
+            confidence=confidence,
+            emotion_state=emotion_state,
+            source_type="trading_agent",
+            source_ref=self._text(analysis.get("query_id")),
+            source_payload=source_payload,
+        )
+        evaluation = self.discipline_service.evaluate(candidate)
+        final_position_pct = float(evaluation.allowed_position_pct or 0.0)
+        risk_flags = self._unique_texts([
+            *risk_alerts,
+            self._text(details.get("risk_warning")),
+            *(rule.summary for rule in evaluation.rules if rule.status in {"warn", "block"}),
+        ])
+        scoring = self._score_report(
+            template=template,
+            model_action=model_action,
+            entry_signal=entry_signal,
+            current_price=current_price,
+            entry_low=entry_low,
+            entry_high=entry_high,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            catalysts=catalysts,
+            news_risks=risk_alerts,
+            news_sentiment=self._text(intelligence.get("sentiment_summary")) or self._text(details.get("market_sentiment")),
+            evaluation=evaluation,
+            emotion_state=emotion_state,
+            timing=timing,
+        )
+        source_payload["risk_report_score"] = scoring["total_score"]
+        can_buy = (
+            model_action in BUY_ACTIONS
+            and entry_signal["status"] == "confirmed"
+            and evaluation.verdict != "block"
+            and final_position_pct > 0
+            and scoring["total_score"] >= scoring["buy_score_threshold"]
+            and timing["allows_new_position"]
+        )
+        verdict = self._verdict(
+            model_action=model_action,
+            can_buy=can_buy,
+            evaluation_verdict=evaluation.verdict,
+        )
+        reasons = self._unique_texts([
+            self._text(core.get("one_sentence")),
+            self._text(details.get("buy_reason")),
+            self._text(signal_attribution.get("strongest_bullish_signal")),
+            *entry_signal["reasons"],
+        ])
+        add_conditions = self._add_conditions(
+            can_buy=can_buy,
+            entry_high=entry_high or entry_price,
+            final_position_pct=final_position_pct,
+            watch_conditions=watch_conditions,
+        )
+        reduce_conditions = self._reduce_conditions(
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            risk_flags=risk_flags,
+        )
+        emotion_label = EMOTION_LABELS.get(emotion_state, emotion_state)
+        emotion_rule = next((rule for rule in evaluation.rules if rule.id == "emotion-state"), None)
+
+        return {
+            "report_title": "交易纪律风险报告",
+            "query_id": analysis.get("query_id"),
+            "trace_id": analysis.get("trace_id"),
+            "generated_at": self.now_provider().isoformat(),
+            "stock_code": normalized_code,
+            "stock_name": stock_name,
+            "instrument_type": "etf" if self._is_etf(normalized_code, stock_name) else "stock",
+            "decision": {
+                "verdict": verdict,
+                "can_buy": can_buy,
+                "model_action": model_action,
+                "operation_advice": self._text(summary.get("operation_advice")) or raw_action or "观望",
+                "conclusion": self._text(core.get("one_sentence")) or self._text(summary.get("analysis_summary")) or "暂无明确结论",
+                "confidence": confidence_text,
+                "score": scoring["total_score"],
+                "score_label": scoring["label"],
+                "reasons": reasons,
+                "risk_flags": risk_flags,
+            },
+            "market_news": {
+                "summary": self._text(details.get("news_summary")) or self._text(intelligence.get("latest_news")) or "暂无有效消息摘要",
+                "sentiment": self._text(intelligence.get("sentiment_summary")) or self._text(details.get("market_sentiment")) or "中性",
+                "catalysts": catalysts,
+                "risks": risk_alerts,
+                "earnings_outlook": self._text(intelligence.get("earnings_outlook")),
+            },
+            "technical": {
+                "current_price": current_price,
+                "change_pct": self._number(meta.get("change_pct")),
+                "trend": self._text(summary.get("trend_prediction")) or "未知",
+                "summary": self._text(details.get("technical_analysis")) or "技术数据不足",
+                "ma_analysis": self._text(details.get("ma_analysis")),
+                "volume_analysis": self._text(details.get("volume_analysis")),
+                "pattern_analysis": self._text(details.get("pattern_analysis")),
+                "price_position": self._mapping(data_perspective.get("price_position")),
+                "signal_attribution": signal_attribution,
+                "entry_signal": entry_signal,
+                "timing": timing,
+                "data_quality": data_quality,
+            },
+            "trade_plan": {
+                "entry_price": entry_price,
+                "entry_low": entry_low,
+                "entry_high": entry_high,
+                "stop_loss": stop_loss,
+                "take_profit": take_profit,
+                "ai_position_pct": ai_position_pct,
+                "ai_position_text": ai_position_text,
+                "final_position_pct": final_position_pct,
+                "add_conditions": add_conditions,
+                "reduce_conditions": reduce_conditions,
+                "invalidation": invalidation,
+                "holding_period": holding_period,
+            },
+            "emotion": {
+                "state": emotion_state,
+                "label": emotion_label,
+                "impact": emotion_rule.summary if emotion_rule else "未触发额外情绪约束。",
+                "requires_cooldown": emotion_state in {"revenge", "fomo", "overconfident", "fatigued"},
+            },
+            "scoring": scoring,
+            "template": template,
+            "candidate": candidate.__dict__,
+            "discipline": evaluation.as_dict(),
+            "phase_decision": phase_decision,
+            "checklist": checklist,
+        }
+
+    @staticmethod
+    def _mapping(value: Any) -> dict[str, Any]:
+        return dict(value) if isinstance(value, Mapping) else {}
+
+    @staticmethod
+    def _text(value: Any) -> str:
+        return " ".join(str(value or "").split()).strip()
+
+    @classmethod
+    def _text_list(cls, value: Any) -> list[str]:
+        if isinstance(value, (list, tuple)):
+            return cls._unique_texts([cls._text(item) for item in value])
+        text = cls._text(value)
+        return [text] if text else []
+
+    @staticmethod
+    def _number(value: Any) -> Optional[float]:
+        try:
+            number = float(value)
+            return number if number == number else None
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _positive_number(cls, value: Any) -> Optional[float]:
+        number = cls._number(value)
+        return number if number is not None and number > 0 else None
+
+    @classmethod
+    def _price_range(cls, value: Any) -> tuple[Optional[float], Optional[float]]:
+        text = cls._text(value).replace(",", "")
+        numbers = [float(item) for item in re.findall(r"\d+(?:\.\d+)?", text)]
+        prices = [item for item in numbers if item > 0]
+        if len(prices) >= 2:
+            return min(prices[:2]), max(prices[:2])
+        if len(prices) == 1:
+            return prices[0], prices[0]
+        return None, None
+
+    @classmethod
+    def _position_pct(cls, value: Any, *, model_action: str, score: float) -> tuple[float, str]:
+        text = cls._text(value)
+        percent = re.findall(r"(\d+(?:\.\d+)?)\s*%", text)
+        if percent:
+            return min(100.0, max(0.0, float(percent[0]))), text
+        ratios = re.findall(r"(\d+(?:\.\d+)?)\s*成", text)
+        if ratios:
+            return min(100.0, max(0.0, float(ratios[0]) * 10.0)), text
+        if "半仓" in text:
+            return 50.0, text
+        if model_action not in BUY_ACTIONS:
+            return 0.0, text or "不新增仓位"
+        fallback = 10.0 if score >= 75 else 5.0
+        return fallback, text or f"试仓 {fallback:.0f}%"
+
+    @staticmethod
+    def _normalize_action(value: str) -> str:
+        text = value.lower()
+        if any(token in text for token in ("加仓", "add")):
+            return "add"
+        if any(token in text for token in ("买入", "buy")):
+            return "buy"
+        if any(token in text for token in ("减仓", "reduce")):
+            return "reduce"
+        if any(token in text for token in ("卖出", "sell")):
+            return "sell"
+        if any(token in text for token in ("回避", "avoid")):
+            return "avoid"
+        return "watch"
+
+    @classmethod
+    def _entry_signal(
+        cls,
+        *,
+        model_action: str,
+        entry_price: Optional[float],
+        stop_loss: Optional[float],
+        take_profit: Optional[float],
+        immediate_action: str,
+        technical_text: str,
+    ) -> dict[str, Any]:
+        reasons: list[str] = []
+        if model_action not in BUY_ACTIONS:
+            return {"status": "absent", "label": "无买入信号", "reasons": ["智能体当前未给出买入或加仓动作。"]}
+        if entry_price and stop_loss and take_profit:
+            reasons.append("入场、止损和目标价已形成完整价格结构。")
+        else:
+            reasons.append("入场、止损或目标价缺失，暂不能执行。")
+        wait_markers = ("等待", "观察", "禁止", "不追", "无盘中动作")
+        bearish_markers = ("空头", "破位", "死叉", "放量下跌", "趋势转弱")
+        waiting = any(marker in immediate_action for marker in wait_markers)
+        bearish = any(marker in technical_text for marker in bearish_markers)
+        if immediate_action:
+            reasons.append(f"市场阶段动作：{immediate_action}")
+        if bearish:
+            reasons.append("技术面仍含空头或破位信号。")
+        confirmed = bool(entry_price and stop_loss and take_profit and not waiting and not bearish)
+        return {
+            "status": "confirmed" if confirmed else "pending",
+            "label": "明确入场信号" if confirmed else "等待入场确认",
+            "reasons": reasons,
+        }
+
+    @staticmethod
+    def _confidence(value: str) -> float:
+        if "高" in value or value.lower() == "high":
+            return 0.85
+        if "低" in value or value.lower() == "low":
+            return 0.4
+        return 0.65
+
+    @staticmethod
+    def _data_quality(*, current_price: Any, stop_loss: Any, take_profit: Any, technical: Any, news: Any) -> str:
+        available = sum(bool(item) for item in (current_price, stop_loss, take_profit, technical, news))
+        return "high" if available >= 5 else "medium" if available >= 3 else "poor"
+
+    @classmethod
+    def _timing_decision(
+        cls,
+        *,
+        now: datetime,
+        phase_context: dict[str, Any],
+        change_pct: Optional[float],
+        entry_signal: dict[str, Any],
+        model_action: str,
+    ) -> dict[str, Any]:
+        phase = str(phase_context.get("phase") or "unknown").strip().lower()
+        market_time = str(phase_context.get("market_local_time") or "")
+        time_match = re.search(r"(?:T|\s|^)(\d{1,2}):(\d{2})", market_time)
+        market_hour = int(time_match.group(1)) if time_match else now.hour
+        if phase == "premarket":
+            bucket, label = "premarket", "盘前"
+        elif phase in {"postmarket", "non_trading"}:
+            bucket, label = "postmarket", "盘后 / 非交易时段"
+        elif phase == "lunch_break":
+            bucket, label = "lunch", "午间休市"
+        elif phase == "closing_auction":
+            bucket, label = "afternoon", "尾盘"
+        elif phase == "intraday":
+            bucket, label = ("morning", "早盘") if market_hour < 12 else ("afternoon", "午后")
+        else:
+            bucket, label = "unknown", "时点未知"
+
+        move = change_pct if change_pct is not None else 0.0
+        confirmed = entry_signal.get("status") == "confirmed" and model_action in BUY_ACTIONS
+        action = "按入场信号执行" if confirmed else "等待明确入场信号"
+        rationale = "当前涨跌幅未触发时点反向规则。"
+        next_check = "下一次价格或量能确认"
+        allows_new_position = confirmed
+        timing_score = 85.0 if confirmed else 45.0
+
+        if bucket in {"premarket", "postmarket"}:
+            action = "只制定计划，不执行即时买卖"
+            rationale = "当前不在连续交易时段，不能把盘前或盘后信息当成已成交信号。"
+            next_check = "下一交易时段开盘后"
+            allows_new_position = False
+            timing_score = 45.0
+        elif bucket == "lunch":
+            action = "等待午后开盘确认"
+            rationale = "午间价格和量能尚未完成，午后再确认方向。"
+            next_check = "午后开盘后 15-30 分钟"
+            allows_new_position = False
+            timing_score = 50.0
+        elif bucket == "morning" and move >= 2.0:
+            action = "早盘大涨优先减仓，不追高"
+            rationale = "早盘快速拉升容易透支当日空间，已有仓位分批锁定利润，空仓等待回踩。"
+            next_check = "午间或首次回踩后"
+            allows_new_position = False
+            timing_score = 35.0
+        elif bucket == "morning" and move <= -2.0:
+            action = "支撑确认后分批买入 / 加仓" if confirmed else "早盘大跌先等止跌信号"
+            rationale = "大跌本身不是买点；只有支撑、量价和入场信号同时确认才允许分批操作，浮亏仓位不得摊平。"
+            next_check = "早盘止跌并重新站稳入场区间后"
+            allows_new_position = confirmed
+            timing_score = 80.0 if confirmed else 35.0
+        elif bucket == "afternoon" and move >= 2.0:
+            action = "午后大涨优先减仓"
+            rationale = "午后拉升留给回撤处理的时间更少，已有仓位分批兑现，不新增追高仓位。"
+            next_check = "尾盘量价确认"
+            allows_new_position = False
+            timing_score = 30.0
+        elif bucket == "afternoon" and move <= -2.0:
+            action = "今日不接飞刀，下一交易日再买"
+            rationale = "午后大跌缺少当日修复窗口，等待次日开盘和支撑确认后再评估。"
+            next_check = "下一交易日开盘后 15-30 分钟"
+            allows_new_position = False
+            timing_score = 25.0
+
+        return {
+            "phase": phase,
+            "bucket": bucket,
+            "label": label,
+            "change_pct": change_pct,
+            "action": action,
+            "rationale": rationale,
+            "next_check": next_check,
+            "allows_new_position": allows_new_position,
+            "score": timing_score,
+        }
+
+    @classmethod
+    def _score_report(
+        cls,
+        *,
+        template: dict[str, Any],
+        model_action: str,
+        entry_signal: dict[str, Any],
+        current_price: Optional[float],
+        entry_low: Optional[float],
+        entry_high: Optional[float],
+        stop_loss: Optional[float],
+        take_profit: Optional[float],
+        catalysts: list[str],
+        news_risks: list[str],
+        news_sentiment: str,
+        evaluation: Any,
+        emotion_state: str,
+        timing: dict[str, Any],
+    ) -> dict[str, Any]:
+        sentiment = news_sentiment.lower()
+        market_score = 60.0 + min(20.0, len(catalysts) * 5.0) - min(40.0, len(news_risks) * 10.0)
+        if any(token in sentiment for token in ("积极", "正面", "利好", "positive")):
+            market_score += 10.0
+        if any(token in sentiment for token in ("消极", "负面", "利空", "negative")):
+            market_score -= 15.0
+
+        signal_status = entry_signal.get("status")
+        technical_score = {"confirmed": 85.0, "pending": 50.0, "absent": 20.0}.get(signal_status, 30.0)
+        if model_action in BUY_ACTIONS:
+            technical_score += 10.0
+        elif model_action in SELL_ACTIONS:
+            technical_score -= 20.0
+
+        timing_score = float(timing.get("score") or 0.0)
+        if current_price and entry_low and entry_high and entry_low <= current_price <= entry_high:
+            timing_score += 5.0
+
+        reward_risk = cls._number(getattr(evaluation, "reward_risk_ratio", None))
+        position_score = 20.0
+        if stop_loss and take_profit:
+            position_score += 25.0
+        if reward_risk is not None:
+            if reward_risk >= 2.0:
+                position_score += 45.0
+            elif reward_risk >= 1.5:
+                position_score += 30.0
+            elif reward_risk >= 1.0:
+                position_score += 15.0
+
+        discipline_score = {"pass": 95.0, "warn": 60.0, "block": 0.0}.get(
+            str(getattr(evaluation, "verdict", "block")),
+            0.0,
+        )
+        emotion_scores = {
+            "neutral": 90.0,
+            "calm": 95.0,
+            "anxious": 70.0,
+            "fomo": 45.0,
+            "revenge": 0.0,
+            "overconfident": 45.0,
+            "fatigued": 65.0,
+        }
+        raw_scores = {
+            "market_news": (market_score, "催化、利空与消息情绪综合评分"),
+            "technical": (technical_score, f"技术与模型动作：{model_action}"),
+            "entry_timing": (timing_score, f"{timing.get('label')}：{timing.get('action')}"),
+            "position_risk": (position_score, f"预期盈亏比 {reward_risk:.2f}:1" if reward_risk is not None else "盈亏比数据不足"),
+            "discipline": (discipline_score, f"纪律裁决：{getattr(evaluation, 'verdict', 'block')}"),
+            "emotion": (emotion_scores.get(emotion_state, 60.0), f"情绪状态：{EMOTION_LABELS.get(emotion_state, emotion_state)}"),
+        }
+
+        section_scores: list[dict[str, Any]] = []
+        weighted_total = 0.0
+        total_weight = 0.0
+        for section in template.get("sections") or []:
+            if not section.get("enabled"):
+                continue
+            key = str(section.get("key") or "")
+            raw_score, reason = raw_scores.get(key, (0.0, "未找到对应评分器"))
+            score = round(max(0.0, min(100.0, raw_score)), 1)
+            weight = max(0.0, float(section.get("weight") or 0.0))
+            weighted_total += score * weight
+            total_weight += weight
+            section_scores.append({
+                "key": key,
+                "title": section.get("title") or key,
+                "score": score,
+                "weight": weight,
+                "weighted_score": round(score * weight / 100.0, 1),
+                "reason": reason,
+            })
+
+        total_score = round(weighted_total / total_weight, 1) if total_weight > 0 else 0.0
+        buy_threshold = float(template.get("buy_score_threshold") or 75.0)
+        watch_threshold = float(template.get("watch_score_threshold") or 55.0)
+        label = "高分候选" if total_score >= buy_threshold else "观察候选" if total_score >= watch_threshold else "风险回避"
+        return {
+            "total_score": total_score,
+            "label": label,
+            "buy_score_threshold": buy_threshold,
+            "watch_score_threshold": watch_threshold,
+            "sections": section_scores,
+        }
+
+    @staticmethod
+    def _verdict(*, model_action: str, can_buy: bool, evaluation_verdict: str) -> str:
+        if model_action in SELL_ACTIONS:
+            return "reduce" if model_action in {"reduce", "sell"} else "avoid"
+        if evaluation_verdict == "block":
+            return "avoid"
+        if can_buy:
+            return "buy"
+        return "wait"
+
+    @classmethod
+    def _add_conditions(
+        cls,
+        *,
+        can_buy: bool,
+        entry_high: Optional[float],
+        final_position_pct: float,
+        watch_conditions: list[str],
+    ) -> list[str]:
+        conditions = list(watch_conditions[:2])
+        if entry_high:
+            conditions.append(f"价格有效站稳 {entry_high:.2f}，且量价配合后再考虑加仓。")
+        conditions.append(f"加仓后单标的总仓位不得超过 {final_position_pct:.2f}%。")
+        conditions.append("只允许盈利加仓，不因浮亏摊低成本。")
+        if not can_buy:
+            conditions.insert(0, "当前尚未通过买入闸门，不执行加仓。")
+        return cls._unique_texts(conditions)
+
+    @classmethod
+    def _reduce_conditions(
+        cls,
+        *,
+        stop_loss: Optional[float],
+        take_profit: Optional[float],
+        risk_flags: list[str],
+    ) -> list[str]:
+        conditions: list[str] = []
+        if take_profit:
+            conditions.append(f"价格接近 {take_profit:.2f} 时分批止盈，冲高回落则优先减仓。")
+        if stop_loss:
+            conditions.append(f"有效跌破 {stop_loss:.2f} 立即止损，不补仓等待回本。")
+        if risk_flags:
+            conditions.append("出现新增重大利空、监管或业绩风险时主动降低仓位。")
+        conditions.append("入场逻辑失效或技术趋势转弱时减仓，不等待目标价。")
+        return cls._unique_texts(conditions)
+
+    @classmethod
+    def _unique_texts(cls, values: list[Any]) -> list[str]:
+        result: list[str] = []
+        for value in values:
+            text = cls._text(value)
+            if text and text not in result:
+                result.append(text)
+        return result
+
+    @staticmethod
+    def _is_etf(stock_code: str, stock_name: str) -> bool:
+        digits = re.sub(r"\D", "", stock_code)
+        return (
+            "ETF" in stock_name.upper()
+            or (len(digits) == 6 and digits.startswith(ETF_PREFIXES))
+        )
