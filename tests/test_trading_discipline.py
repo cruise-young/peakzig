@@ -245,10 +245,24 @@ def test_trading_agent_source_snapshot_is_preserved_in_contract(client) -> None:
         json=_candidate(
             source_type="trading_agent",
             source_ref="agent-run-42",
-            source_payload={"model": "trader-v1", "decision_type": "buy", "confidence": 0.86},
+            source_payload={
+                "model": "trader-v1",
+                "decision_type": "buy",
+                "confidence": 0.86,
+                "decision_matrix_snapshot": {"question_coverage": 100, "dimensions": [{"key": "technical"}]},
+                "user_execution": {
+                    "buy_time": "2026-07-13T09:35",
+                    "position_pct": 4,
+                    "final_reason": "九维证据通过且量价信号确认",
+                    "take_profit": 11.2,
+                    "stop_loss": 9.6,
+                },
+            },
         ),
     )
     assert created.status_code == 200, created.text
     metadata = created.json()["plan"]["metadata"]
     assert metadata["source_ref"] == "agent-run-42"
     assert metadata["source_payload"]["model"] == "trader-v1"
+    assert metadata["source_payload"]["decision_matrix_snapshot"]["question_coverage"] == 100
+    assert metadata["source_payload"]["user_execution"]["position_pct"] == 4

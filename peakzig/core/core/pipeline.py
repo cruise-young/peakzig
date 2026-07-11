@@ -466,7 +466,7 @@ class StockAnalysisPipeline:
             # API Key for the traditional analysis path are not silently
             # switched to Agent mode (which is slower and more expensive).
             use_agent = bool(getattr(self, "force_agent", False) or getattr(self.config, 'agent_mode', False))
-            if self.force_agent and not getattr(self.config, 'agent_mode', False):
+            if getattr(self, "force_agent", False) and not getattr(self.config, 'agent_mode', False):
                 logger.info(f"{stock_name}({code}) Trading risk workflow force-enabled agent mode")
             if not use_agent:
                 if self.analysis_skills:
@@ -1292,6 +1292,31 @@ class StockAnalysisPipeline:
                 )
                 logger.info(f"[{code}] Agent mode: local intelligence evidence injected into news_context")
 
+            agent_news_response = None
+            if self.search_service is not None and self.search_service.is_available:
+                try:
+                    agent_news_response = self.search_service.search_stock_news(
+                        stock_code=code,
+                        stock_name=stock_name,
+                        max_results=5,
+                    )
+                    if agent_news_response.success and agent_news_response.results:
+                        fresh_news_context = agent_news_response.to_context(max_results=5)
+                        existing = initial_context.get("news_context")
+                        initial_context["news_context"] = (
+                            f"{existing}\n\n{fresh_news_context}"
+                            if existing
+                            else fresh_news_context
+                        )
+                        initial_context["news_result_count"] = len(agent_news_response.results)
+                        logger.info(
+                            "[%s] Agent mode: injected %s fresh news items into analysis context",
+                            code,
+                            len(agent_news_response.results),
+                        )
+                except Exception as e:
+                    logger.warning("[%s] Agent mode pre-analysis news fetch failed: %s", code, e)
+
             # Issue #1066: ensure deep history is in DB before agent tools run
             self._ensure_agent_history(code)
 
@@ -1429,15 +1454,16 @@ class StockAnalysisPipeline:
 
             resolved_stock_name = result.name if result and result.name else stock_name
 
-            # 保存新闻情报到数据库（Agent 工具结果仅用于 LLM 上下文，未持久化，Fixes #396）
-            # 使用 search_stock_news（与 Agent 工具调用逻辑一致），仅 1 次 API 调用，无额外延迟
+            # Persist the exact news batch that entered the Agent context.
             if self.search_service is not None and self.search_service.is_available:
                 try:
-                    news_response = self.search_service.search_stock_news(
-                        stock_code=code,
-                        stock_name=resolved_stock_name,
-                        max_results=5
-                    )
+                    news_response = agent_news_response
+                    if news_response is None:
+                        news_response = self.search_service.search_stock_news(
+                            stock_code=code,
+                            stock_name=resolved_stock_name,
+                            max_results=5,
+                        )
                     if news_response.success and news_response.results:
                         query_context = self._build_query_context(query_id=query_id)
                         self.db.save_news_intel(
@@ -1461,6 +1487,7 @@ class StockAnalysisPipeline:
                             "stock_name": resolved_stock_name,
                         },
                         news_content=initial_context.get("news_context"),
+                        news_result_count=initial_context.get("news_result_count"),
                         realtime_quote=realtime_quote,
                         chip_data=chip_data,
                         analysis_context_pack_overview=analysis_context_pack_overview,
@@ -1865,6 +1892,12 @@ class StockAnalysisPipeline:
             if isinstance(nested_dashboard, dict) and isinstance(top_level_phase_decision, dict):
                 nested_dashboard = dict(nested_dashboard)
                 nested_dashboard.setdefault("phase_decision", top_level_phase_decision)
+
+            raw_decision_matrix = dash.get("decision_matrix") if isinstance(dash, dict) else None
+            if not isinstance(raw_decision_matrix, dict) and isinstance(nested_dashboard, dict):
+                raw_decision_matrix = nested_dashboard.get("decision_matrix")
+            if isinstance(raw_decision_matrix, dict):
+                result.decision_matrix = raw_decision_matrix
 
             # The AI returns a top-level dict that contains a nested 'dashboard' sub-key
             # with core_conclusion / battle_plan / intelligence.  AnalysisResult's helper
@@ -2625,7 +2658,7 @@ class StockAnalysisPipeline:
             chip_data=initial_context.get("chip_distribution"),
             fundamental_context=fundamental_context,
             news_context=initial_context.get("news_context"),
-            news_result_count=None,
+            news_result_count=initial_context.get("news_result_count"),
             metadata={
                 "query_id": query_id,
                 "trigger_source": self.query_source,
@@ -2768,6 +2801,7 @@ class StockAnalysisPipeline:
         report_type: ReportType = ReportType.SIMPLE,
         analysis_query_id: Optional[str] = None,
         current_time: Optional[datetime] = None,
+        force_refresh: bool = False,
     ) -> Optional[AnalysisResult]:
         """
         处理单只股票的完整流程
@@ -2810,7 +2844,9 @@ class StockAnalysisPipeline:
             self._emit_progress(12, f"{code}：正在准备分析任务")
             # Step 1: 获取并保存数据
             success, error = self.fetch_and_save_stock_data(
-                code, current_time=current_time
+                code,
+                force_refresh=force_refresh,
+                current_time=current_time,
             )
             
             if not success:

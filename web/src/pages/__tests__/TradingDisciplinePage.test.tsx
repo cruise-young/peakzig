@@ -5,19 +5,27 @@ import TradingDisciplinePage from '../TradingDisciplinePage';
 
 const {
   getProfile, getContext, getPlans, getRiskTemplate, analyzeRisk,
+  submitRiskRequest, getRiskRequest, listRiskRequests, cancelRiskRequest,
+  downloadRiskMarkdown, notifyRiskToFeishu,
   createPlan, updatePlan, updateProfile, updateRiskTemplate,
 } = vi.hoisted(() => ({
   getProfile: vi.fn(), getContext: vi.fn(), getPlans: vi.fn(), getRiskTemplate: vi.fn(),
   analyzeRisk: vi.fn(), createPlan: vi.fn(), updatePlan: vi.fn(),
+  submitRiskRequest: vi.fn(), getRiskRequest: vi.fn(), listRiskRequests: vi.fn(), cancelRiskRequest: vi.fn(),
+  downloadRiskMarkdown: vi.fn(), notifyRiskToFeishu: vi.fn(),
   updateProfile: vi.fn(), updateRiskTemplate: vi.fn(),
 }));
 
 vi.mock('../../api/discipline', () => ({
   disciplineApi: {
     getProfile, getContext, getPlans, getRiskTemplate, analyzeRisk,
+    submitRiskRequest, getRiskRequest, listRiskRequests, cancelRiskRequest,
+    downloadRiskMarkdown, notifyRiskToFeishu,
     createPlan, updatePlan, updateProfile, updateRiskTemplate,
   },
 }));
+
+vi.mock('html-to-image', () => ({ toPng: vi.fn() }));
 
 const settings = {
   name: '我的纪律', enforcementMode: 'enforce' as const, accountEquity: 100000,
@@ -33,6 +41,7 @@ const template = {
   decisionInstruction: '没有明确入场信号时不得买入。',
   buyScoreThreshold: 75,
   watchScoreThreshold: 55,
+  minimumResearchCoverage: 60,
   version: 3,
   source: 'user',
   createdAt: '2026-07-11T10:00:00',
@@ -43,6 +52,31 @@ const template = {
     { key: 'position_risk' as const, title: '仓位与退出', enabled: true, instruction: '检查仓位风险', weight: 15 },
     { key: 'discipline' as const, title: '交易纪律', enabled: true, instruction: '检查纪律规则', weight: 15 },
     { key: 'emotion' as const, title: '情绪风险', enabled: true, instruction: '检查用户情绪', weight: 10 },
+  ],
+  researchDimensions: [
+    ['technical', '技术面', 16, 10, 8],
+    ['fundamental', '基本面', 7, 14, 14],
+    ['valuation', '估值', 7, 14, 16],
+    ['money_flow', '资金面', 16, 8, 7],
+    ['sentiment', '市场情绪', 12, 7, 4],
+    ['moat', '护城河', 8, 13, 16],
+    ['business_model', '商业模式', 8, 12, 14],
+    ['industry', '行业景气', 14, 11, 11],
+    ['supply_chain', '产业链', 12, 11, 10],
+  ].map(([key, title, bullWeight, neutralWeight, bearWeight]) => ({
+    key: key as 'technical' | 'fundamental' | 'valuation' | 'money_flow' | 'sentiment' | 'moat' | 'business_model' | 'industry' | 'supply_chain',
+    title: title as string,
+    enabled: true,
+    instruction: `检查${title}`,
+    bullWeight: bullWeight as number,
+    neutralWeight: neutralWeight as number,
+    bearWeight: bearWeight as number,
+  })),
+  notificationFields: [
+    { key: 'decision' as const, title: '决策', enabled: true },
+    { key: 'score' as const, title: '评分', enabled: true },
+    { key: 'risk_flags' as const, title: '主要风险', enabled: true },
+    { key: 'data_sources' as const, title: '关键来源', enabled: false },
   ],
 };
 
@@ -92,11 +126,105 @@ const report = {
   },
   emotion: { state: 'calm', label: '平静', impact: '未触发额外仓位约束。', requiresCooldown: false },
   scoring: {
-    totalScore: 82, label: '高分候选', buyScoreThreshold: 75, watchScoreThreshold: 55,
+    totalScore: 82, gateScore: 86, researchScore: 82, researchConfidence: 84, researchCoverage: 100,
+    label: '高分候选', buyScoreThreshold: 75, watchScoreThreshold: 55,
     sections: template.sections.map((section) => ({
       key: section.key, title: section.title, score: 82, weight: section.weight,
       weightedScore: 12, reason: '证据满足模板要求',
     })),
+  },
+  researchFusion: {
+    marketRegime: 'bull' as const,
+    score: 82,
+    confidence: 84,
+    coverage: 100,
+    minimumCoverage: 60,
+    sourceStatus: 'model' as const,
+    modelDimensionCount: 9,
+    enabledDimensionCount: 9,
+    questionCount: 9,
+    answeredQuestionCount: 9,
+    supportedQuestionCount: 9,
+    unknownQuestionCount: 0,
+    answerCoverage: 100,
+    questionCoverage: 100,
+    criticalQuestionCoverage: 100,
+    consistency: '基本一致',
+    gatePassed: true,
+    gateReasons: [],
+    dimensions: template.researchDimensions.map((dimension) => ({
+      key: dimension.key,
+      title: dimension.title,
+      score: 82,
+      confidence: 84,
+      effectiveScore: 76.9,
+      direction: 'bullish' as const,
+      dataStatus: 'available' as const,
+      summary: `${dimension.title}证据偏多。`,
+      checks: [{
+        key: `${dimension.key}-check`,
+        question: `${dimension.title}必答问题`,
+        critical: true,
+        status: 'supported' as const,
+        answer: `${dimension.title}答案已核验`,
+        value: '测试值',
+        benchmark: '测试标准',
+        logic: '测试证据支持该结论',
+        evidence: [`[${dimension.title}|2026-07-11] 测试证据`],
+        sources: ['test-provider'],
+        unavailableReason: '',
+      }],
+      questionCount: 1,
+      answeredQuestionCount: 1,
+      supportedQuestionCount: 1,
+      criticalQuestionCount: 1,
+      supportedCriticalCount: 1,
+      questionCoverage: 100,
+      evidence: [`[${dimension.title}|2026-07-11] 测试证据`],
+      risks: [],
+      sources: ['test-provider'],
+      configuredWeight: dimension.bullWeight,
+      weight: dimension.bullWeight,
+      weightedContribution: 8,
+      vetoTrigger: false,
+      vetoReason: '',
+      source: 'model',
+    })),
+    bullArguments: ['[技术面] 平台放量突破'],
+    bearArguments: ['[估值] 估值仍需跟踪'],
+    conflicts: [],
+    conflictResolution: '当前各维度方向基本一致。',
+    riskCrossValidation: [{
+      risk: '需求恢复不及预期',
+      identifiedBy: ['fundamental' as const, 'industry' as const],
+      agentCount: 2,
+      status: 'high_probability' as const,
+      impact: '盈利兑现延后',
+      mitigation: '跌破止损位退出',
+    }],
+    scenarios: [{
+      key: 'base' as const,
+      label: '基准',
+      probability: 60,
+      thesis: '需求改善延续',
+      trigger: '量价继续确认',
+      targetPrice: 1.32,
+      upsidePct: 10.9,
+      invalidation: '跌破1.14',
+    }],
+    dataSources: [{ dataPoint: '收盘价', value: '1.19', source: 'test-provider', date: '2026-07-11' }],
+    advisoryVetoes: [],
+    dataQuality: 'high',
+  },
+  decisionSources: {
+    queryId: 'q1', traceId: 't1', querySource: 'trading_risk', modelUsed: 'codex_cli',
+    sourceStatus: 'model', dataQuality: 'high', researchCoverage: 100,
+    modelDimensionCount: 9, enabledDimensionCount: 9, questionCoverage: 100,
+    unknownQuestionCount: 0, diagnosticStatus: 'normal',
+    diagnosticReason: '数据与模型调用正常',
+    diagnosticComponents: { llm: { status: 'normal', label: 'LLM', message: 'Codex CLI 返回结构化结果' } },
+    dataSources: [{ dataPoint: '收盘价', value: '1.19', source: 'test-provider', date: '2026-07-11' }],
+    dimensions: [{ key: 'technical' as const, title: '技术面', source: 'model', dataStatus: 'available', sources: ['test-provider'], evidence: ['平台突破'] }],
   },
   template,
   candidate: {
@@ -106,6 +234,31 @@ const report = {
   },
   discipline: evaluation,
   phaseDecision: {}, checklist: [],
+};
+
+const processingRequest = {
+  id: 11, taskId: 'task-11', queryId: 'task-11', traceId: 'task-11',
+  stockCode: '512480', stockName: null, sector: '半导体', holdingPeriod: '5d', emotionState: 'calm',
+  status: 'processing' as const, progress: 35, progressMessage: '正在获取行情',
+  request: {}, result: null, decisionSources: null, createdAt: '2026-07-11T10:00:00', updatedAt: '2026-07-11T10:00:01',
+};
+
+const completedRequest = {
+  ...processingRequest,
+  status: 'completed' as const,
+  progress: 100,
+  progressMessage: '风控决策已完成',
+  stockName: '半导体ETF',
+  decisionVerdict: 'buy' as const,
+  decisionScore: 82,
+  sourceStatus: 'model',
+  researchCoverage: 100,
+  modelDimensionCount: 9,
+  enabledDimensionCount: 9,
+  modelUsed: 'codex_cli',
+  result: report,
+  decisionSources: report.decisionSources,
+  completedAt: '2026-07-11T10:02:00',
 };
 
 describe('TradingDisciplinePage', () => {
@@ -125,6 +278,16 @@ describe('TradingDisciplinePage', () => {
     });
     getPlans.mockResolvedValue({ items: [], total: 0 });
     getRiskTemplate.mockResolvedValue(template);
+    listRiskRequests.mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 10, pages: 0 });
+    submitRiskRequest.mockResolvedValue(processingRequest);
+    getRiskRequest.mockResolvedValue(completedRequest);
+    cancelRiskRequest.mockResolvedValue({ ...processingRequest, status: 'cancelled', progressMessage: '风控请求已中断' });
+    downloadRiskMarkdown.mockResolvedValue(new Blob(['# report'], { type: 'text/markdown' }));
+    notifyRiskToFeishu.mockResolvedValue({ success: true, message: '风控报告已发送到飞书', requestId: 11, channel: 'feishu', templateVersion: 3 });
+    createPlan.mockResolvedValue({
+      plan: { id: 21, status: 'validated', stockCode: '512480' },
+      evaluation,
+    });
     analyzeRisk.mockResolvedValue(report);
   });
 
@@ -148,7 +311,7 @@ describe('TradingDisciplinePage', () => {
     fireEvent.change(screen.getByLabelText('当前情绪状态'), { target: { value: 'calm' } });
     fireEvent.click(screen.getByRole('button', { name: '生成风险报告' }));
 
-    await waitFor(() => expect(analyzeRisk).toHaveBeenCalledWith({
+    await waitFor(() => expect(submitRiskRequest).toHaveBeenCalledWith({
       stockCode: '512480', sector: '半导体', holdingPeriod: '5d', emotionState: 'calm',
     }));
     expect(await screen.findByRole('article', { name: '交易纪律风险报告' })).toBeInTheDocument();
@@ -158,6 +321,42 @@ describe('TradingDisciplinePage', () => {
     expect(screen.getByText('早盘')).toBeInTheDocument();
     expect(screen.getByText('按入场信号执行')).toBeInTheDocument();
     expect(screen.getByText('纪律允许仓位')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '多维决策矩阵' })).toBeInTheDocument();
+    expect(screen.getByText('需求恢复不及预期')).toBeInTheDocument();
+    expect(screen.getByText('研究闸门通过')).toBeInTheDocument();
+    expect(screen.getAllByText('test-provider').length).toBeGreaterThan(0);
+    expect(screen.getByRole('heading', { name: '决策信息来源' })).toBeInTheDocument();
+    expect(screen.getAllByText('codex_cli').length).toBeGreaterThan(0);
+    expect(screen.getByText('双层评分与最终闸门')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '导出文档' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '导出图片' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '发送飞书' }));
+    await waitFor(() => expect(notifyRiskToFeishu).toHaveBeenCalledWith(11));
+
+    fireEvent.change(screen.getByLabelText('买入时间'), { target: { value: '2026-07-13T09:35' } });
+    fireEvent.change(screen.getByLabelText('买入仓位 %'), { target: { value: '4' } });
+    fireEvent.change(screen.getByLabelText('用户止损线'), { target: { value: '1.13' } });
+    fireEvent.change(screen.getByLabelText('用户止盈线'), { target: { value: '1.35' } });
+    fireEvent.change(screen.getByLabelText('最终买入原因'), { target: { value: '九维证据通过且量价信号确认' } });
+    fireEvent.click(screen.getByRole('button', { name: '执行计划' }));
+
+    await waitFor(() => expect(createPlan).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'buy',
+      requestedPositionPct: 4,
+      stopLoss: 1.13,
+      targetPrice: 1.35,
+      sourcePayload: expect.objectContaining({
+        risk_request_id: 11,
+        decision_matrix_snapshot: report.researchFusion,
+        user_execution: {
+          buyTime: '2026-07-13T09:35',
+          positionPct: 4,
+          finalReason: '九维证据通过且量价信号确认',
+          takeProfit: 1.35,
+          stopLoss: 1.13,
+        },
+      }),
+    })));
   });
 
   it('edits and versions the Agent report template separately from the four inputs', async () => {
@@ -166,10 +365,57 @@ describe('TradingDisciplinePage', () => {
     await screen.findByRole('heading', { name: '交易风控' });
 
     fireEvent.click(screen.getByRole('tab', { name: '报告模板' }));
+    expect(screen.getByRole('heading', { name: '九维研究矩阵权重' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '通知字段' })).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('模板名称'), { target: { value: '我的风控模板' } });
     fireEvent.click(screen.getByRole('button', { name: '保存模板' }));
 
     await waitFor(() => expect(updateRiskTemplate).toHaveBeenCalledWith(expect.objectContaining({ name: '我的风控模板' })));
     expect(await screen.findByText(/报告模板 v4 已生效/)).toBeInTheDocument();
+  });
+
+  it('restores an in-flight request after a page refresh', async () => {
+    listRiskRequests.mockResolvedValue({ items: [processingRequest], total: 1, page: 1, pageSize: 10, pages: 1 });
+    getRiskRequest.mockResolvedValue(completedRequest);
+
+    render(<MemoryRouter><TradingDisciplinePage /></MemoryRouter>);
+
+    await waitFor(() => expect(getRiskRequest).toHaveBeenCalledWith(11));
+    expect(await screen.findByRole('article', { name: '交易纪律风险报告' })).toBeInTheDocument();
+  });
+
+  it('opens a historical report at its export actions', async () => {
+    const scrollIntoView = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      value: scrollIntoView,
+    });
+    listRiskRequests.mockResolvedValue({
+      items: [{ ...completedRequest, result: null }],
+      total: 1,
+      page: 1,
+      pageSize: 10,
+      pages: 1,
+    });
+
+    render(<MemoryRouter><TradingDisciplinePage /></MemoryRouter>);
+    await screen.findByRole('heading', { name: '交易风控' });
+    fireEvent.click(screen.getByRole('tab', { name: '请求记录' }));
+    fireEvent.click(screen.getByRole('button', { name: '查看' }));
+    fireEvent.click(await screen.findByRole('button', { name: '打开完整报告与导出' }));
+
+    expect(await screen.findByRole('button', { name: '导出文档' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '导出图片' })).toBeInTheDocument();
+    await waitFor(() => expect(scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' }));
+  });
+
+  it('keeps core risk settings usable when request history fails', async () => {
+    listRiskRequests.mockRejectedValue(new Error('history unavailable'));
+
+    render(<MemoryRouter><TradingDisciplinePage /></MemoryRouter>);
+
+    expect(await screen.findByRole('heading', { name: '交易风控' })).toBeInTheDocument();
+    expect(screen.getByLabelText('股票代码')).toBeInTheDocument();
+    expect(getRiskTemplate).toHaveBeenCalled();
   });
 });

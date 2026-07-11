@@ -1707,8 +1707,8 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
             self.assertEqual(result.name, "科创芯片ETF")
             pipeline.search_service.search_stock_news.assert_called_once_with(
                 stock_code="588200",
-                stock_name="科创芯片ETF",
-                max_results=5
+                stock_name="股票588200",
+                max_results=5,
             )
             pipeline.db.save_news_intel.assert_called_once()
             saved_kwargs = pipeline.db.save_news_intel.call_args.kwargs

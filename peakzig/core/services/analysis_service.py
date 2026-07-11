@@ -130,6 +130,7 @@ class AnalysisService:
                 skip_analysis=False,
                 single_stock_notify=send_notification,
                 report_type=rt,
+                force_refresh=force_refresh,
             )
             
             if result is None:
@@ -251,10 +252,14 @@ class AnalysisService:
                 "fundamental_analysis": result.fundamental_analysis,
                 "market_sentiment": result.market_sentiment,
                 "sector_position": result.sector_position,
+                "company_highlights": getattr(result, "company_highlights", ""),
+                "hot_topics": getattr(result, "hot_topics", ""),
                 "buy_reason": result.buy_reason,
                 "risk_warning": result.risk_warning,
+                "data_sources": getattr(result, "data_sources", ""),
             },
             "dashboard": result.dashboard,
+            "decision_matrix": getattr(result, "decision_matrix", None),
         }
         decision_signal_summary = getattr(result, "decision_signal_summary", None)
         if decision_signal_summary:

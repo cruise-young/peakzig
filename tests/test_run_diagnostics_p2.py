@@ -293,6 +293,33 @@ class RunDiagnosticsP2TestCase(unittest.TestCase):
             ["daily_bars_missing"],
         )
 
+    def test_cached_daily_analysis_input_is_reported_available_without_provider_run(self) -> None:
+        summary = build_run_diagnostic_summary(
+            context_snapshot={
+                "diagnostics": {"provider_runs": [], "llm_runs": []},
+                "analysis_context_pack_overview": _analysis_context_overview(
+                    blocks=[
+                        {
+                            "key": "daily_bars",
+                            "label": "日线",
+                            "status": "available",
+                            "source": "storage.get_analysis_context",
+                            "record_count": 30,
+                            "warnings": [],
+                            "missing_reasons": [],
+                        }
+                    ]
+                ),
+            },
+            raw_result={"success": True},
+            report_saved=True,
+        )
+
+        daily = summary["components"]["daily_data"]
+        self.assertEqual(daily["status"], "ok")
+        self.assertIn("本地持久化数据", daily["message"])
+        self.assertEqual(daily["details"]["analysis_input_status"], "available")
+
     def test_news_input_missing_mentions_followup_related_news_scope(self) -> None:
         summary = build_run_diagnostic_summary(
             context_snapshot={

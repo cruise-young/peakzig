@@ -218,12 +218,54 @@ class TradingRiskReportSection(BaseModel):
     weight: float = Field(..., ge=0, le=100)
 
 
+class TradingRiskResearchDimension(BaseModel):
+    key: Literal[
+        "technical",
+        "fundamental",
+        "valuation",
+        "money_flow",
+        "sentiment",
+        "moat",
+        "business_model",
+        "industry",
+        "supply_chain",
+    ]
+    title: str = Field(..., min_length=1, max_length=64)
+    enabled: bool = True
+    instruction: str = Field(..., min_length=1, max_length=2000)
+    bull_weight: float = Field(..., ge=0, le=100)
+    neutral_weight: float = Field(..., ge=0, le=100)
+    bear_weight: float = Field(..., ge=0, le=100)
+
+
+class TradingRiskNotificationField(BaseModel):
+    key: Literal[
+        "decision",
+        "score",
+        "conclusion",
+        "position",
+        "entry",
+        "stop_loss",
+        "take_profit",
+        "timing",
+        "risk_flags",
+        "catalysts",
+        "coverage",
+        "data_sources",
+    ]
+    title: str = Field(..., min_length=1, max_length=32)
+    enabled: bool = True
+
+
 class TradingRiskReportTemplateRequest(BaseModel):
     name: str = Field("标准交易风控模板", min_length=1, max_length=64)
     decision_instruction: str = Field(..., min_length=1, max_length=4000)
     buy_score_threshold: float = Field(75, ge=0, le=100)
     watch_score_threshold: float = Field(55, ge=0, le=100)
+    minimum_research_coverage: float = Field(60, ge=0, le=100)
+    notification_fields: list[TradingRiskNotificationField] = Field(default_factory=list, max_length=12)
     sections: list[TradingRiskReportSection] = Field(..., min_length=6, max_length=6)
+    research_dimensions: list[TradingRiskResearchDimension] = Field(..., min_length=9, max_length=9)
 
     @model_validator(mode="after")
     def validate_template(self):
@@ -238,10 +280,33 @@ class TradingRiskReportTemplateRequest(BaseModel):
         keys = [section.key for section in self.sections]
         if len(set(keys)) != len(keys) or set(keys) != expected:
             raise ValueError("risk report template must contain each supported section exactly once")
+        expected_dimensions = {
+            "technical",
+            "fundamental",
+            "valuation",
+            "money_flow",
+            "sentiment",
+            "moat",
+            "business_model",
+            "industry",
+            "supply_chain",
+        }
+        dimension_keys = [dimension.key for dimension in self.research_dimensions]
+        if len(set(dimension_keys)) != len(dimension_keys) or set(dimension_keys) != expected_dimensions:
+            raise ValueError("risk report template must contain each supported research dimension exactly once")
         if self.watch_score_threshold >= self.buy_score_threshold:
             raise ValueError("watch score threshold must be lower than buy score threshold")
         if sum(section.weight for section in self.sections if section.enabled) <= 0:
             raise ValueError("enabled report sections must have a positive total weight")
+        enabled_dimensions = [dimension for dimension in self.research_dimensions if dimension.enabled]
+        if not enabled_dimensions:
+            raise ValueError("at least one research dimension must be enabled")
+        notification_keys = [field.key for field in self.notification_fields]
+        if len(set(notification_keys)) != len(notification_keys):
+            raise ValueError("notification fields must not contain duplicate keys")
+        for field in ("bull_weight", "neutral_weight", "bear_weight"):
+            if sum(float(getattr(dimension, field)) for dimension in enabled_dimensions) <= 0:
+                raise ValueError(f"enabled research dimensions must have a positive {field} total")
         return self
 
 
@@ -249,6 +314,14 @@ class TradingRiskReportTemplateResponse(TradingRiskReportTemplateRequest):
     version: int
     source: str
     created_at: datetime
+
+
+class TradingRiskNotificationResponse(BaseModel):
+    success: bool
+    message: str
+    request_id: int
+    channel: Literal["feishu"] = "feishu"
+    template_version: int
 
 
 class TradingRiskAnalysisResponse(BaseModel):
@@ -265,8 +338,57 @@ class TradingRiskAnalysisResponse(BaseModel):
     trade_plan: dict[str, Any]
     emotion: dict[str, Any]
     scoring: dict[str, Any]
+    research_fusion: dict[str, Any]
+    decision_sources: dict[str, Any] = Field(default_factory=dict)
     template: TradingRiskReportTemplateResponse
     candidate: TradeCandidateRequest
     discipline: DisciplineEvaluationResponse
     phase_decision: dict[str, Any] = Field(default_factory=dict)
     checklist: list[str] = Field(default_factory=list)
+
+
+class TradingRiskRequestRecordResponse(BaseModel):
+    id: int
+    task_id: str
+    query_id: Optional[str] = None
+    trace_id: Optional[str] = None
+    stock_code: str
+    stock_name: Optional[str] = None
+    sector: Optional[str] = None
+    holding_period: str
+    emotion_state: str
+    status: Literal[
+        "pending",
+        "processing",
+        "cancel_requested",
+        "completed",
+        "failed",
+        "cancelled",
+        "interrupted",
+    ]
+    progress: int = Field(0, ge=0, le=100)
+    progress_message: Optional[str] = None
+    decision_verdict: Optional[str] = None
+    decision_score: Optional[float] = None
+    can_buy: Optional[bool] = None
+    source_status: Optional[str] = None
+    research_coverage: Optional[float] = None
+    model_dimension_count: Optional[int] = None
+    enabled_dimension_count: Optional[int] = None
+    model_used: Optional[str] = None
+    request: dict[str, Any] = Field(default_factory=dict)
+    result: Optional[dict[str, Any]] = None
+    decision_sources: Optional[dict[str, Any]] = None
+    error_message: Optional[str] = None
+    created_at: datetime
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    updated_at: datetime
+
+
+class TradingRiskRequestListResponse(BaseModel):
+    items: list[TradingRiskRequestRecordResponse]
+    total: int
+    page: int
+    page_size: int
+    pages: int

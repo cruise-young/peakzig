@@ -49,6 +49,7 @@ from peakzig.core.llm.hermes import (
     route_has_hermes,
     sanitize_hermes_error_text,
 )
+from peakzig.core.services.trading_decision_questionnaire import questionnaire_for_prompt
 from peakzig.core.llm.generation_params import apply_litellm_generation_params
 from peakzig.core.llm.errors import call_litellm_with_param_recovery
 from peakzig.core.llm.backend_registry import (
@@ -113,6 +114,130 @@ def _localized_text(language: Any, *, en: str, zh: str, ko: str) -> str:
     if normalized == "ko":
         return ko
     return zh
+
+
+def _format_trade_risk_prompt_section(portfolio_context: Any) -> str:
+    """Expose only the explicit trading-risk request to the model prompt."""
+    if not isinstance(portfolio_context, dict):
+        return ""
+    template = portfolio_context.get("risk_report_template")
+    trade_context = portfolio_context.get("trade_risk_context")
+    if not isinstance(template, dict) or not isinstance(trade_context, dict):
+        return ""
+
+    dimensions = questionnaire_for_prompt([
+        {
+            "key": str(item.get("key") or ""),
+            "title": str(item.get("title") or ""),
+            "instruction": str(item.get("instruction") or ""),
+        }
+        for item in template.get("research_dimensions", [])
+        if isinstance(item, dict) and item.get("enabled", True)
+    ])
+    if not dimensions:
+        return ""
+
+    request_context = {
+        "sector": trade_context.get("sector"),
+        "holding_period": trade_context.get("holding_period"),
+        "emotion_state": trade_context.get("emotion_state"),
+        "template_name": template.get("name"),
+        "decision_instruction": template.get("decision_instruction"),
+        "research_dimensions": dimensions,
+    }
+    request_json = json.dumps(request_context, ensure_ascii=False, indent=2)
+    dimension_keys = [item["key"] for item in dimensions if item["key"]]
+    dimension_keys_json = json.dumps(dimension_keys, ensure_ascii=False)
+    return f"""
+
+---
+
+## 交易风控多维决策扩展（必须执行）
+
+这是一次交易风控请求。用户输入与当前启用模板如下：
+
+```json
+{request_json}
+```
+
+除了标准决策仪表盘，顶层 JSON 必须增加 `decision_matrix`，并严格使用以下结构：
+
+```json
+{{
+  "decision_matrix": {{
+    "market_regime": "bull/neutral/bear",
+    "dimensions": [
+      {{
+        "key": "technical",
+        "score": 0,
+        "confidence": 0,
+        "direction": "bullish/bearish/neutral/unknown",
+        "data_status": "available/partial/missing",
+        "summary": "本维度结论",
+        "checks": [
+          {{
+            "key": "price_and_date",
+            "question": "必须与模板中的required_questions完全一致",
+            "status": "supported/partial/unknown/risk",
+            "answer": "直接回答问题，不得留空",
+            "value": "量化值及单位；不适用时说明",
+            "benchmark": "比较标准、阈值或历史/行业基准",
+            "logic": "从数据到结论的完整推导链",
+            "evidence": ["[数据来源|数据日期] 可核验事实"],
+            "sources": ["数据源名称或URL"],
+            "unavailable_reason": "仅status=unknown时必填"
+          }}
+        ],
+        "evidence": ["[数据来源|数据日期] 可核验事实"],
+        "risks": ["本维度识别的风险"],
+        "sources": ["数据源名称或URL"],
+        "veto_trigger": false,
+        "veto_reason": "仅在ST、退市、停牌、重大造假或其他明确硬风险时填写"
+      }}
+    ],
+    "bull_arguments": ["[来源维度] 有数据支撑的多方论据"],
+    "bear_arguments": ["[来源维度] 有数据支撑的空方论据"],
+    "conflicts": ["互相冲突的维度与事实"],
+    "conflict_resolution": "说明偏信哪一方、依据和待验证条件",
+    "risk_cross_validation": [
+      {{
+        "risk": "风险描述",
+        "identified_by": ["technical", "industry"],
+        "impact": "可能影响",
+        "mitigation": "缓解或退出动作"
+      }}
+    ],
+    "scenarios": [
+      {{
+        "key": "conservative/base/optimistic",
+        "probability": 0,
+        "thesis": "核心假设",
+        "trigger": "可验证触发条件",
+        "target_price": null,
+        "invalidation": "失效条件"
+      }}
+    ],
+    "data_sources": [
+      {{"data_point": "关键数据点", "value": "值", "source": "来源", "date": "YYYY-MM-DD"}}
+    ]
+  }}
+}}
+```
+
+强制规则：
+- `dimensions` 必须且只能包含当前启用维度：{dimension_keys_json}，每个维度恰好一次。
+- 每个维度的 `checks` 必须逐项回答该维度 `required_questions`，key 不得缺失、重复或新增；即使数据不可得也必须保留该问题。
+- 每个答案必须包含结论、数值/单位、比较基准、推导逻辑、证据和来源。量化问题必须给出数据日期；不得只写“偏强”“尚可”等无依据形容词。
+- 数据不可得时使用 `status=unknown`，在 `answer` 中明确“未核验”，填写 `unavailable_reason`，同时把维度降为 `partial/missing`；禁止把未知写成中性事实。
+- 当前价、均线、MACD、量价、换手和入场信号归入技术/资金维度；收入利润、ROE、现金流和资产负债归入基本面。
+- 评分口径统一为 0=强烈看空、50=中性、100=强烈看多；置信度为 0-100。
+- 数据缺失时必须输出 `score=50`、`confidence=0`、`data_status=missing`，不得用常识补数。
+- 证据必须来自本次输入，并标注来源或日期；观点不能伪装成事实。
+- 同一风险由哪些维度独立识别必须如实列出，系统会重新计算确认等级。
+- 多空分差明显时必须写出冲突和仲裁条件，禁止简单平均后省略分歧。
+- 目标价、概率或估值参数没有数据依据时填 `null`，禁止反推或编造。
+- 模型只负责研究判断；最终评分、仓位、时点和是否可买由代码与纪律规则裁决。
+"""
 
 
 def _normalize_risk_warning_values(value: Any) -> List[str]:
@@ -1685,6 +1810,7 @@ class AnalysisResult:
 
     # ========== 决策仪表盘 (新增) ==========
     dashboard: Optional[Dict[str, Any]] = None  # 完整的决策仪表盘数据
+    decision_matrix: Optional[Dict[str, Any]] = None  # 交易风控多维研究矩阵
 
     # ========== 走势分析 ==========
     trend_analysis: str = ""  # 走势形态分析（支撑位、压力位、趋势线等）
@@ -1748,6 +1874,7 @@ class AnalysisResult:
             'action': self.action,
             'action_label': self.action_label,
             'dashboard': self.dashboard,  # 决策仪表盘数据
+            'decision_matrix': self.decision_matrix,
             'trend_analysis': self.trend_analysis,
             'short_term_outlook': self.short_term_outlook,
             'medium_term_outlook': self.medium_term_outlook,
@@ -4076,6 +4203,10 @@ class GeminiAnalyzer:
 """
 
         # 明确的输出要求
+        trade_risk_prompt = _format_trade_risk_prompt_section(context.get("portfolio_context"))
+        if trade_risk_prompt:
+            prompt += trade_risk_prompt
+
         prompt += f"""
 ---
 
@@ -4547,6 +4678,7 @@ class GeminiAnalyzer:
                 report_language=report_language,
                 # 决策仪表盘
                 dashboard=dashboard,
+                decision_matrix=data.get('decision_matrix') if isinstance(data.get('decision_matrix'), dict) else None,
                 # 走势分析
                 trend_analysis=data.get('trend_analysis', ''),
                 short_term_outlook=data.get('short_term_outlook', ''),

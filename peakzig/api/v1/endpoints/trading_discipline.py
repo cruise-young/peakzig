@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 from typing import Optional
+from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Response
 
 from peakzig.api.v1.schemas.trading_discipline import (
     DisciplineBatchEvaluateRequest,
@@ -23,6 +24,9 @@ from peakzig.api.v1.schemas.trading_discipline import (
     TradePlanUpdateRequest,
     TradingRiskAnalysisRequest,
     TradingRiskAnalysisResponse,
+    TradingRiskNotificationResponse,
+    TradingRiskRequestListResponse,
+    TradingRiskRequestRecordResponse,
     TradingRiskReportTemplateRequest,
     TradingRiskReportTemplateResponse,
 )
@@ -34,7 +38,13 @@ from peakzig.core.services.trading_discipline_service import (
 )
 from peakzig.core.services.trading_risk_analysis_service import (
     TradingRiskAnalysisError,
-    TradingRiskAnalysisService,
+)
+from peakzig.core.services.trading_risk_request_service import (
+    TradingRiskRequestNotFoundError,
+    TradingRiskRequestService,
+)
+from peakzig.core.services.trading_risk_report_export_service import (
+    TradingRiskReportExportService,
 )
 from peakzig.core.services.trading_risk_template_service import TradingRiskTemplateService
 
@@ -47,12 +57,26 @@ def _service() -> TradingDisciplineService:
     return TradingDisciplineService()
 
 
-def _risk_service() -> TradingRiskAnalysisService:
-    return TradingRiskAnalysisService()
+def _risk_request_service() -> TradingRiskRequestService:
+    return TradingRiskRequestService()
 
 
 def _template_service() -> TradingRiskTemplateService:
     return TradingRiskTemplateService()
+
+
+def _completed_risk_result(request_id: int) -> tuple[dict, dict]:
+    try:
+        record = _risk_request_service().get(request_id)
+    except TradingRiskRequestNotFoundError as exc:
+        raise _not_found(exc)
+    result = record.get("result")
+    if record.get("status") != "completed" or not isinstance(result, dict):
+        raise HTTPException(
+            status_code=409,
+            detail={"error": "report_not_ready", "message": "风控报告尚未完成，暂不能导出或发送"},
+        )
+    return record, result
 
 
 def _candidate(request: TradeCandidateRequest) -> TradeCandidate:
@@ -103,10 +127,10 @@ def evaluate_candidate(request: TradeCandidateRequest) -> DisciplineEvaluationRe
     summary="Generate an AI-assisted trading discipline risk report",
 )
 async def analyze_trading_risk(request: TradingRiskAnalysisRequest) -> TradingRiskAnalysisResponse:
-    """Run market/news/technical analysis and apply deterministic discipline rules."""
+    """Compatibility endpoint; execution is also persisted as a durable request."""
     try:
         payload = await asyncio.to_thread(
-            _risk_service().analyze,
+            _risk_request_service().execute_inline,
             stock_code=request.stock_code,
             sector=request.sector,
             holding_period=request.holding_period,
@@ -126,6 +150,116 @@ async def analyze_trading_risk(request: TradingRiskAnalysisRequest) -> TradingRi
             status_code=500,
             detail={"error": "internal_error", "message": "交易纪律风险报告生成失败"},
         )
+
+
+@router.post(
+    "/risk-requests",
+    response_model=TradingRiskRequestRecordResponse,
+    status_code=202,
+    summary="Submit an asynchronous trading-risk decision request",
+)
+def submit_trading_risk_request(
+    request: TradingRiskAnalysisRequest,
+) -> TradingRiskRequestRecordResponse:
+    try:
+        payload = _risk_request_service().submit(
+            stock_code=request.stock_code.strip().upper(),
+            sector=request.sector,
+            holding_period=request.holding_period,
+            emotion_state=request.emotion_state,
+        )
+        return TradingRiskRequestRecordResponse.model_validate(payload)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    except Exception as exc:
+        logger.error("Trading risk request submission failed: %s", exc, exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail={"error": "internal_error", "message": "风控请求提交失败"},
+        )
+
+
+@router.get(
+    "/risk-requests",
+    response_model=TradingRiskRequestListResponse,
+    summary="List durable trading-risk decision requests",
+)
+def list_trading_risk_requests(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=50),
+) -> TradingRiskRequestListResponse:
+    return TradingRiskRequestListResponse.model_validate(
+        _risk_request_service().list(page=page, page_size=page_size)
+    )
+
+
+@router.get(
+    "/risk-requests/{request_id}",
+    response_model=TradingRiskRequestRecordResponse,
+    summary="Get one trading-risk decision request with sources",
+)
+def get_trading_risk_request(request_id: int) -> TradingRiskRequestRecordResponse:
+    try:
+        return TradingRiskRequestRecordResponse.model_validate(
+            _risk_request_service().get(request_id)
+        )
+    except TradingRiskRequestNotFoundError as exc:
+        raise _not_found(exc)
+
+
+@router.post(
+    "/risk-requests/{request_id}/cancel",
+    response_model=TradingRiskRequestRecordResponse,
+    summary="Cancel a running trading-risk decision request",
+)
+def cancel_trading_risk_request(request_id: int) -> TradingRiskRequestRecordResponse:
+    try:
+        return TradingRiskRequestRecordResponse.model_validate(
+            _risk_request_service().cancel(request_id)
+        )
+    except TradingRiskRequestNotFoundError as exc:
+        raise _not_found(exc)
+
+
+@router.get(
+    "/risk-requests/{request_id}/export/markdown",
+    summary="Export one durable trading-risk report as Markdown",
+)
+def export_trading_risk_markdown(request_id: int) -> Response:
+    _record, result = _completed_risk_result(request_id)
+    content = TradingRiskReportExportService.build_document(result)
+    stock_code = str(result.get("stock_code") or request_id)
+    filename = quote(f"交易风控-{stock_code}-{request_id}.md")
+    return Response(
+        content=content,
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+    )
+
+
+@router.post(
+    "/risk-requests/{request_id}/notify/feishu",
+    response_model=TradingRiskNotificationResponse,
+    summary="Send a concise template-driven trading-risk report to Feishu",
+)
+async def notify_trading_risk_to_feishu(request_id: int) -> TradingRiskNotificationResponse:
+    _record, result = _completed_risk_result(request_id)
+    template = _template_service().get_template()
+    content = TradingRiskReportExportService.build_notification(result, template)
+    try:
+        from peakzig.core.notification import NotificationService
+
+        success = await asyncio.to_thread(NotificationService().send_to_feishu, content)
+    except Exception as exc:
+        logger.error("Trading risk Feishu notification failed: %s", exc, exc_info=True)
+        success = False
+    message = "风控报告已发送到飞书" if success else "飞书发送失败，请检查通知渠道配置"
+    return TradingRiskNotificationResponse(
+        success=success,
+        message=message,
+        request_id=request_id,
+        template_version=int(template["version"]),
+    )
 
 
 @router.get(

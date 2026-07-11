@@ -184,6 +184,7 @@ describe('disciplineApi', () => {
       decisionInstruction: '没有信号不得买入',
       buyScoreThreshold: 80,
       watchScoreThreshold: 55,
+      minimumResearchCoverage: 60,
       version: 2,
       source: 'user',
       createdAt: '2026-07-11T10:00:00',
@@ -194,12 +195,22 @@ describe('disciplineApi', () => {
         instruction: '检查趋势和量价',
         weight: 30,
       }],
+      researchDimensions: [{
+        key: 'technical' as const,
+        title: '技术面',
+        enabled: true,
+        instruction: '检查趋势和量价',
+        bullWeight: 16,
+        neutralWeight: 10,
+        bearWeight: 8,
+      }],
     };
     put.mockResolvedValueOnce({ data: {
       ...template,
       decision_instruction: template.decisionInstruction,
       buy_score_threshold: 80,
       watch_score_threshold: 55,
+      minimum_research_coverage: 60,
       created_at: template.createdAt,
     } });
 
@@ -210,10 +221,65 @@ describe('disciplineApi', () => {
       decision_instruction: '没有信号不得买入',
       buy_score_threshold: 80,
       watch_score_threshold: 55,
+      minimum_research_coverage: 60,
       sections: [{
         key: 'technical', title: '技术结构', enabled: true,
         instruction: '检查趋势和量价', weight: 30,
       }],
+      research_dimensions: [{
+        key: 'technical', title: '技术面', enabled: true,
+        instruction: '检查趋势和量价', bull_weight: 16,
+        neutral_weight: 10, bear_weight: 8,
+      }],
     });
+  });
+
+  it('writes concise Feishu notification fields with the report template', async () => {
+    const template = {
+      name: '通知模板',
+      decisionInstruction: '没有信号不得买入',
+      buyScoreThreshold: 75,
+      watchScoreThreshold: 55,
+      minimumResearchCoverage: 60,
+      version: 3,
+      source: 'user',
+      createdAt: '2026-07-11T10:00:00',
+      sections: [],
+      researchDimensions: [],
+      notificationFields: [
+        { key: 'decision' as const, title: '决策', enabled: true },
+        { key: 'data_sources' as const, title: '来源', enabled: false },
+      ],
+    };
+    put.mockResolvedValueOnce({ data: template });
+
+    await disciplineApi.updateRiskTemplate(template);
+
+    expect(put).toHaveBeenCalledWith('/api/v1/discipline/risk-template', expect.objectContaining({
+      notification_fields: [
+        { key: 'decision', title: '决策', enabled: true },
+        { key: 'data_sources', title: '来源', enabled: false },
+      ],
+    }));
+  });
+
+  it('exports Markdown and sends a risk report to Feishu', async () => {
+    const blob = new Blob(['# report'], { type: 'text/markdown' });
+    get.mockResolvedValueOnce({ data: blob });
+    post.mockResolvedValueOnce({ data: {
+      success: true,
+      message: '风控报告已发送到飞书',
+      request_id: 12,
+      channel: 'feishu',
+      template_version: 4,
+    } });
+
+    const exported = await disciplineApi.downloadRiskMarkdown(12);
+    const notified = await disciplineApi.notifyRiskToFeishu(12);
+
+    expect(get).toHaveBeenCalledWith('/api/v1/discipline/risk-requests/12/export/markdown', { responseType: 'blob' });
+    expect(exported).toBe(blob);
+    expect(post).toHaveBeenCalledWith('/api/v1/discipline/risk-requests/12/notify/feishu');
+    expect(notified.templateVersion).toBe(4);
   });
 });

@@ -9,6 +9,8 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pandas as pd
+
 # Mock newspaper before search_service import (optional dependency)
 if "newspaper" not in sys.modules:
     mock_np = MagicMock()
@@ -92,6 +94,28 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
         service.search_stock_news("600519", "贵州茅台", max_results=5)
         kwargs = mock_search.call_args[1]
         self.assertEqual(kwargs["days"], 3)
+
+    @patch("akshare.stock_news_em")
+    def test_akshare_stock_news_is_used_when_search_providers_fail(self, mock_stock_news) -> None:
+        today = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        mock_stock_news.return_value = pd.DataFrame([
+            {
+                "新闻标题": "贵州茅台600519发布经营数据",
+                "新闻内容": "公司披露最新经营情况。",
+                "发布时间": today,
+                "文章来源": "东方财富Choice数据",
+                "新闻链接": "https://finance.eastmoney.com/a/test.html",
+            }
+        ])
+        service = SearchService(searxng_public_instances_enabled=False)
+
+        response = service.search_stock_news("600519", "贵州茅台", max_results=5)
+
+        self.assertTrue(response.success)
+        self.assertEqual(response.provider, "AkShareStockNews")
+        self.assertEqual(len(response.results), 1)
+        self.assertEqual(response.results[0].published_date, today[:10])
+        mock_stock_news.assert_called_once_with(symbol="600519")
 
     def test_search_stock_news_strict_filters(self) -> None:
         """Drop old/unknown/future+2, keep future+1 and within-window dates."""

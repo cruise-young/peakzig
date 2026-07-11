@@ -13,6 +13,7 @@ from peakzig.core.storage import (
     DisciplineEventRecord,
     DisciplineProfileRecord,
     TradingRiskTemplateRecord,
+    TradingRiskRequestRecord,
     TradePlanRecord,
     utc_naive_now,
 )
@@ -106,6 +107,81 @@ class TradingDisciplineRepository:
                 source=source,
             )
             session.add(row)
+            session.commit()
+            session.refresh(row)
+            return row
+
+    def create_risk_request(self, fields: dict[str, Any]) -> TradingRiskRequestRecord:
+        with self.db.get_session() as session:
+            row = TradingRiskRequestRecord(**fields)
+            session.add(row)
+            session.commit()
+            session.refresh(row)
+            return row
+
+    def get_risk_request(self, request_id: int) -> Optional[TradingRiskRequestRecord]:
+        with self.db.get_session() as session:
+            return session.get(TradingRiskRequestRecord, request_id)
+
+    def get_risk_request_by_task_id(self, task_id: str) -> Optional[TradingRiskRequestRecord]:
+        with self.db.get_session() as session:
+            return session.execute(
+                select(TradingRiskRequestRecord)
+                .where(TradingRiskRequestRecord.task_id == task_id)
+                .limit(1)
+            ).scalar_one_or_none()
+
+    def list_risk_requests(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 10,
+    ) -> tuple[list[TradingRiskRequestRecord], int]:
+        safe_page = max(1, int(page))
+        safe_size = max(1, min(int(page_size), 50))
+        with self.db.get_session() as session:
+            total = int(session.execute(select(func.count(TradingRiskRequestRecord.id))).scalar() or 0)
+            rows = list(
+                session.execute(
+                    select(TradingRiskRequestRecord)
+                    .order_by(desc(TradingRiskRequestRecord.created_at), desc(TradingRiskRequestRecord.id))
+                    .offset((safe_page - 1) * safe_size)
+                    .limit(safe_size)
+                ).scalars().all()
+            )
+        return rows, total
+
+    def update_risk_request(
+        self,
+        request_id: int,
+        fields: dict[str, Any],
+    ) -> Optional[TradingRiskRequestRecord]:
+        with self.db.get_session() as session:
+            row = session.get(TradingRiskRequestRecord, request_id)
+            if row is None:
+                return None
+            for key, value in fields.items():
+                setattr(row, key, value)
+            row.updated_at = utc_naive_now()
+            session.commit()
+            session.refresh(row)
+            return row
+
+    def complete_risk_request_if_active(
+        self,
+        request_id: int,
+        fields: dict[str, Any],
+    ) -> Optional[TradingRiskRequestRecord]:
+        """Persist completion unless cancellation won the lifecycle race."""
+        with self.db.get_session() as session:
+            row = session.get(TradingRiskRequestRecord, request_id)
+            if row is None:
+                return None
+            if row.status in {"cancel_requested", "cancelled", "interrupted"}:
+                return row
+            for key, value in fields.items():
+                setattr(row, key, value)
+            row.updated_at = utc_naive_now()
             session.commit()
             session.refresh(row)
             return row

@@ -62,7 +62,7 @@ from peakzig.core.utils.sniper_points import extract_sniper_points, parse_sniper
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
-CURRENT_SCHEMA_VERSION = "2026-07-11-trading-risk-template-v1"
+CURRENT_SCHEMA_VERSION = "2026-07-11-trading-risk-requests-v1"
 INTELLIGENCE_ITEM_NULL_SCOPE_VALUE = "__dsa_null_scope__"
 
 # SQLAlchemy ORM 基类
@@ -1069,6 +1069,46 @@ class TradingRiskTemplateRecord(Base):
     created_at = Column(DateTime, default=utc_naive_now, nullable=False, index=True)
 
 
+class TradingRiskRequestRecord(Base):
+    """Durable audit record for one AI-assisted pre-trade risk request."""
+
+    __tablename__ = 'trading_risk_requests'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    task_id = Column(String(64), nullable=False, unique=True, index=True)
+    query_id = Column(String(64), index=True)
+    trace_id = Column(String(64), index=True)
+    stock_code = Column(String(16), nullable=False, index=True)
+    stock_name = Column(String(64))
+    sector = Column(String(128), index=True)
+    holding_period = Column(String(32), nullable=False, default='swing')
+    emotion_state = Column(String(32), nullable=False, default='neutral')
+    status = Column(String(24), nullable=False, default='pending', index=True)
+    progress = Column(Integer, nullable=False, default=0)
+    progress_message = Column(Text)
+    decision_verdict = Column(String(16), index=True)
+    decision_score = Column(Float)
+    can_buy = Column(Boolean)
+    source_status = Column(String(32), index=True)
+    research_coverage = Column(Float)
+    model_dimension_count = Column(Integer)
+    enabled_dimension_count = Column(Integer)
+    model_used = Column(String(128))
+    request_json = Column(Text, nullable=False)
+    result_json = Column(Text)
+    source_json = Column(Text)
+    error_message = Column(Text)
+    created_at = Column(DateTime, default=utc_naive_now, nullable=False, index=True)
+    started_at = Column(DateTime)
+    completed_at = Column(DateTime, index=True)
+    updated_at = Column(DateTime, default=utc_naive_now, onupdate=utc_naive_now, nullable=False, index=True)
+
+    __table_args__ = (
+        Index('ix_trading_risk_request_status_time', 'status', 'created_at'),
+        Index('ix_trading_risk_request_stock_time', 'stock_code', 'created_at'),
+    )
+
+
 class TradePlanRecord(Base):
     """Immutable-at-commit trade contract evaluated by the discipline engine."""
 
@@ -1357,7 +1397,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         session = self._SessionLocal()
         values = {
             "version": CURRENT_SCHEMA_VERSION,
-            "description": "Schema includes provider history, trading discipline, and risk report templates",
+            "description": "metadata.create_all schema includes provider history, trading discipline, risk templates, and durable risk requests",
         }
         try:
             if self._is_sqlite_engine:

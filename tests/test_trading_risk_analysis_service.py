@@ -4,7 +4,63 @@ from datetime import datetime
 from types import SimpleNamespace
 
 from peakzig.core.services.trading_risk_analysis_service import TradingRiskAnalysisService
+from peakzig.core.services.trading_decision_questionnaire import QUESTION_BANK
 from peakzig.core.services.trading_risk_template_service import DEFAULT_RISK_REPORT_TEMPLATE
+
+
+def _decision_matrix():
+    dimensions = []
+    for item in DEFAULT_RISK_REPORT_TEMPLATE["research_dimensions"]:
+        dimensions.append({
+            "key": item["key"],
+            "score": 90,
+            "confidence": 90,
+            "direction": "bullish",
+            "data_status": "available",
+            "summary": f"{item['title']}证据偏多。",
+            "checks": [{
+                "key": question["key"],
+                "status": "supported",
+                "answer": f"{question['key']}已核验",
+                "value": "测试值",
+                "benchmark": question["benchmark"],
+                "logic": "测试数据支持该结论",
+                "evidence": [f"[{item['title']}|2026-07-11] 测试证据"],
+                "sources": ["test-provider"],
+            } for question in QUESTION_BANK[item["key"]]],
+            "evidence": [f"[{item['title']}|2026-07-11] 测试证据"],
+            "risks": ["需求恢复不及预期"] if item["key"] in {"fundamental", "industry"} else [],
+            "sources": ["test-provider"],
+            "veto_trigger": False,
+        })
+    return {
+        "market_regime": "bull",
+        "dimensions": dimensions,
+        "bull_arguments": ["[技术面] 平台放量突破", "[行业景气] 需求改善"],
+        "bear_arguments": ["[估值] 估值仍需跟踪"],
+        "conflicts": [],
+        "conflict_resolution": "当前各维度方向一致。",
+        "risk_cross_validation": [{
+            "risk": "需求恢复不及预期",
+            "identified_by": ["fundamental", "industry"],
+            "impact": "盈利兑现延后",
+            "mitigation": "跌破止损位退出",
+        }],
+        "scenarios": [{
+            "key": "base",
+            "probability": 60,
+            "thesis": "需求改善延续",
+            "trigger": "量价继续确认",
+            "target_price": 1.32,
+            "invalidation": "跌破1.14",
+        }],
+        "data_sources": [{
+            "data_point": "收盘价",
+            "value": "1.19",
+            "source": "test-provider",
+            "date": "2026-07-11",
+        }],
+    }
 
 
 class FakeAnalysisService:
@@ -19,6 +75,19 @@ class FakeAnalysisService:
             "query_id": "risk-query-1",
             "trace_id": "risk-trace-1",
             "stock_name": "半导体ETF",
+            "diagnostic_summary": {
+                "status": "normal",
+                "reason": "正常",
+                "components": {
+                    "daily_data": {
+                        "key": "daily_data",
+                        "label": "日线数据",
+                        "status": "ok",
+                        "message": "日线数据测试源成功",
+                        "details": {"provider": "test", "record_count": 30},
+                    }
+                },
+            },
             "report": {
                 "meta": {"current_price": 1.19, "change_pct": 0.8},
                 "summary": {
@@ -66,6 +135,7 @@ class FakeAnalysisService:
                     "signal_attribution": {"strongest_bullish_signal": "平台放量突破"},
                     "data_perspective": {"price_position": {"label": "突破区"}},
                 },
+                "decision_matrix": _decision_matrix(),
             },
         }
 
@@ -154,16 +224,58 @@ def test_agent_data_and_template_produce_scored_etf_risk_report() -> None:
     assert analysis.kwargs["force_agent"] is True
     assert analysis.kwargs["query_source"] == "trading_risk"
     assert analysis.kwargs["portfolio_context"]["risk_report_template"]["name"] == "标准交易风控模板"
+    assert len(analysis.kwargs["portfolio_context"]["risk_report_template"]["research_dimensions"]) == 9
     assert report["report_title"] == "交易纪律风险报告"
     assert report["instrument_type"] == "etf"
     assert report["decision"]["can_buy"] is True
     assert report["scoring"]["total_score"] >= report["scoring"]["buy_score_threshold"]
+    assert report["research_fusion"]["source_status"] == "model"
+    assert report["research_fusion"]["coverage"] == 100
+    assert report["research_fusion"]["question_coverage"] == 100
+    assert report["research_fusion"]["risk_cross_validation"][0]["status"] == "high_probability"
     assert report["trade_plan"]["final_position_pct"] == 5
     assert report["template"]["version"] == 3
     assert report["technical"]["timing"]["label"] == "早盘"
     assert report["technical"]["timing"]["allows_new_position"] is True
+    assert report["technical"]["daily_data_ready"] is True
+    assert report["decision_sources"]["daily_data_ready"] is True
     assert discipline.candidate.source_payload["risk_report_score"] == report["scoring"]["total_score"]
     assert any("只允许盈利加仓" in item for item in report["trade_plan"]["add_conditions"])
+
+
+def test_missing_daily_data_is_a_hard_buy_gate() -> None:
+    analysis = FakeAnalysisService()
+    original_analyze = analysis.analyze_stock
+
+    def analyze_without_daily(*args, **kwargs):
+        payload = original_analyze(*args, **kwargs)
+        payload["diagnostic_summary"]["components"]["daily_data"] = {
+            "key": "daily_data",
+            "label": "日线数据",
+            "status": "unknown",
+            "message": "日线数据未记录诊断信息",
+        }
+        return payload
+
+    analysis.analyze_stock = analyze_without_daily
+    service = TradingRiskAnalysisService(
+        analysis_service=analysis,
+        discipline_service=FakeDisciplineService(),
+        template_service=FakeTemplateService(),
+        now_provider=lambda: datetime(2026, 7, 11, 10, 30),
+    )
+
+    report = service.analyze(
+        stock_code="512480",
+        sector="半导体",
+        holding_period="5d",
+        emotion_state="calm",
+    )
+
+    assert report["decision"]["can_buy"] is False
+    assert report["decision_sources"]["daily_data_ready"] is False
+    assert "daily_data_required" in report["research_fusion"]["gate_reasons"]
+    assert any("日线数据未进入" in item for item in report["decision"]["risk_flags"])
 
 
 def test_trading_time_rules_gate_morning_and_afternoon_moves() -> None:

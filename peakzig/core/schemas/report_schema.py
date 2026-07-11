@@ -243,6 +243,7 @@ class AnalysisReportSchema(BaseModel):
     confidence_level: Optional[str] = None
 
     dashboard: Optional[Dashboard] = None
+    decision_matrix: Optional[Dict[str, Any]] = None
 
     analysis_summary: Optional[str] = None
     key_points: Optional[str] = None

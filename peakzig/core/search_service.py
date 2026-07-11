@@ -3573,6 +3573,71 @@ class SearchService:
             record_count=record_count,
         )
 
+    @staticmethod
+    def _search_akshare_stock_news(
+        stock_code: str,
+        *,
+        max_results: int,
+    ) -> SearchResponse:
+        """Use Eastmoney's stock-news feed through AkShare as a keyless A-share fallback."""
+        query = f"{stock_code} 个股新闻"
+        normalized_code = (stock_code or "").strip().split(".", 1)[0]
+        if not (normalized_code.isdigit() and len(normalized_code) == 6):
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider="AkShareStockNews",
+                success=False,
+                error_message="仅支持 A 股及场内基金代码",
+            )
+
+        try:
+            import akshare as ak
+
+            frame = ak.stock_news_em(symbol=normalized_code)
+            if frame is None or frame.empty:
+                return SearchResponse(
+                    query=query,
+                    results=[],
+                    provider="AkShareStockNews",
+                    success=True,
+                )
+
+            results: List[SearchResult] = []
+            for item in frame.to_dict(orient="records"):
+                title = str(item.get("新闻标题") or "").strip()
+                url = str(item.get("新闻链接") or "").strip()
+                if not title or not url:
+                    continue
+                published_at = str(item.get("发布时间") or "").strip()
+                published_date = published_at[:10] if len(published_at) >= 10 else None
+                results.append(
+                    SearchResult(
+                        title=title,
+                        snippet=str(item.get("新闻内容") or "").strip()[:500],
+                        url=url,
+                        source=str(item.get("文章来源") or "东方财富").strip(),
+                        published_date=published_date,
+                    )
+                )
+                if len(results) >= max_results:
+                    break
+
+            return SearchResponse(
+                query=query,
+                results=results,
+                provider="AkShareStockNews",
+                success=True,
+            )
+        except Exception as exc:
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider="AkShareStockNews",
+                success=False,
+                error_message=f"个股新闻回退失败: {exc}",
+            )
+
     def search_stock_news(
         self,
         stock_code: str,
@@ -3848,6 +3913,56 @@ class SearchService:
             if best_ranked_response is not None:
                 self._put_cache(cache_key, best_ranked_response)
                 return best_ranked_response
+
+            fallback_started_at = time.monotonic()
+            record_provider_run_started(
+                data_type="news_search",
+                provider="AkShareStockNews",
+                operation="search_stock_news_fallback",
+            )
+            fallback_response = self._search_akshare_stock_news(
+                stock_code,
+                max_results=provider_max_results,
+            )
+            fallback_filtered = self._filter_news_response(
+                fallback_response,
+                search_days=search_days,
+                max_results=provider_max_results,
+                log_scope=f"{stock_code}:AkShareStockNews:stock_news",
+            )
+            fallback_ranked = self._rank_news_response(
+                fallback_filtered,
+                stock_code=stock_code,
+                stock_name=stock_name,
+                prefer_chinese=prefer_chinese,
+                max_results=provider_max_results,
+                log_scope=f"{stock_code}:AkShareStockNews:stock_news",
+            )
+            fallback_admitted = self._limit_search_response(
+                self._filter_ranked_news_for_context(
+                    fallback_ranked,
+                    log_scope=f"{stock_code}:AkShareStockNews:stock_news",
+                ),
+                max_results=max_results,
+            )
+            fallback_count = len(fallback_admitted.results or [])
+            self._record_news_search_run(
+                provider="AkShareStockNews",
+                operation="search_stock_news_fallback",
+                success=bool(fallback_response.success),
+                latency_ms=self._elapsed_ms(fallback_started_at),
+                record_count=fallback_count,
+                error_type=None if fallback_response.success else "StockNewsFallbackError",
+                error_message=fallback_response.error_message,
+            )
+            had_provider_success = had_provider_success or fallback_response.success
+            if fallback_count:
+                logger.info(
+                    "AkShare 个股新闻回退成功，返回 %s 条有效结果",
+                    fallback_count,
+                )
+                self._put_cache(cache_key, fallback_admitted)
+                return fallback_admitted
 
             if had_provider_success:
                 return SearchResponse(

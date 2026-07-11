@@ -9,6 +9,7 @@ from typing import Any, Callable, Optional
 
 from peakzig.core.schemas.trading_discipline import TradeCandidate
 from peakzig.core.services.analysis_service import AnalysisService
+from peakzig.core.services.trading_decision_fusion_service import TradingDecisionFusionService
 from peakzig.core.services.trading_discipline_service import TradingDisciplineService
 from peakzig.core.services.trading_risk_template_service import TradingRiskTemplateService
 from peakzig.core.utils.sniper_points import parse_sniper_value
@@ -39,11 +40,13 @@ class TradingRiskAnalysisService:
         analysis_service: Optional[AnalysisService] = None,
         discipline_service: Optional[TradingDisciplineService] = None,
         template_service: Optional[TradingRiskTemplateService] = None,
+        fusion_service: Optional[TradingDecisionFusionService] = None,
         now_provider: Optional[Callable[[], datetime]] = None,
     ) -> None:
         self.analysis_service = analysis_service or AnalysisService()
         self.discipline_service = discipline_service or TradingDisciplineService()
         self.template_service = template_service or TradingRiskTemplateService()
+        self.fusion_service = fusion_service or TradingDecisionFusionService()
         self.now_provider = now_provider or datetime.now
 
     def analyze(
@@ -53,14 +56,20 @@ class TradingRiskAnalysisService:
         sector: Optional[str],
         holding_period: str,
         emotion_state: str,
+        query_id: Optional[str] = None,
+        trace_id: Optional[str] = None,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
     ) -> dict[str, Any]:
         normalized_code = str(stock_code or "").strip().upper()
+        if progress_callback:
+            progress_callback(3, "正在准备风控模板与交易上下文")
         template = self.template_service.get_template()
         template_prompt = {
             "name": template["name"],
             "decision_instruction": template["decision_instruction"],
             "buy_score_threshold": template["buy_score_threshold"],
             "watch_score_threshold": template["watch_score_threshold"],
+            "minimum_research_coverage": template["minimum_research_coverage"],
             "sections": [
                 {
                     "key": section["key"],
@@ -71,12 +80,33 @@ class TradingRiskAnalysisService:
                 for section in template["sections"]
                 if section.get("enabled")
             ],
+            "research_dimensions": [
+                {
+                    "key": dimension["key"],
+                    "title": dimension["title"],
+                    "instruction": dimension["instruction"],
+                    "bull_weight": dimension["bull_weight"],
+                    "neutral_weight": dimension["neutral_weight"],
+                    "bear_weight": dimension["bear_weight"],
+                    "enabled": dimension.get("enabled", True),
+                }
+                for dimension in template["research_dimensions"]
+                if dimension.get("enabled", True)
+            ],
         }
+        def analysis_progress(progress: int, message: str) -> None:
+            if progress_callback:
+                mapped = 8 + round(max(0, min(100, int(progress))) * 0.72)
+                progress_callback(min(80, mapped), message)
+
         analysis = self.analysis_service.analyze_stock(
             normalized_code,
             report_type="detailed",
             force_refresh=True,
             send_notification=False,
+            query_id=query_id,
+            trace_id=trace_id,
+            progress_callback=analysis_progress,
             analysis_phase="auto",
             query_source="trading_risk",
             portfolio_context={
@@ -92,6 +122,8 @@ class TradingRiskAnalysisService:
         if not analysis:
             reason = getattr(self.analysis_service, "last_error", None) or "智能体未返回可用分析结果"
             raise TradingRiskAnalysisError(reason)
+        if progress_callback:
+            progress_callback(82, "Agent 分析完成，正在执行九维研究融合")
 
         report = self._mapping(analysis.get("report"))
         meta = self._mapping(report.get("meta"))
@@ -206,6 +238,47 @@ class TradingRiskAnalysisService:
             self._text(details.get("risk_warning")),
             *(rule.summary for rule in evaluation.rules if rule.status in {"warn", "block"}),
         ])
+        research_fusion = self.fusion_service.fuse(
+            raw_matrix=report.get("decision_matrix"),
+            template=template,
+            model_action=model_action,
+            entry_signal=entry_signal,
+            details=details,
+            dashboard=dashboard,
+            catalysts=catalysts,
+            news_risks=risk_alerts,
+            current_price=current_price,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            data_quality=data_quality,
+            change_pct=self._number(meta.get("change_pct")),
+            entry_low=entry_low,
+            entry_high=entry_high,
+        )
+        diagnostic_summary = self._mapping(analysis.get("diagnostic_summary"))
+        diagnostic_components = self._mapping(diagnostic_summary.get("components"))
+        daily_diagnostic = self._mapping(diagnostic_components.get("daily_data"))
+        daily_data_ready = self._daily_data_ready(daily_diagnostic)
+        if not daily_data_ready:
+            research_fusion["gate_passed"] = False
+            gate_reasons = list(research_fusion.get("gate_reasons") or [])
+            if "daily_data_required" not in gate_reasons:
+                gate_reasons.append("daily_data_required")
+            research_fusion["gate_reasons"] = gate_reasons
+            advisory_vetoes = list(research_fusion.get("advisory_vetoes") or [])
+            advisory_vetoes.append({
+                "code": "daily_data_required",
+                "reason": "日线数据未进入本次分析输入，禁止形成可执行买入结论。",
+            })
+            research_fusion["advisory_vetoes"] = advisory_vetoes
+        if progress_callback:
+            progress_callback(90, "研究融合完成，正在交叉验证风险与纪律闸门")
+        risk_flags = self._unique_texts([
+            *risk_flags,
+            None if daily_data_ready else "日线数据未进入本次分析输入，当前结论不可执行。",
+            *(item.get("reason") for item in research_fusion.get("advisory_vetoes", [])),
+            *(item.get("summary") for item in research_fusion.get("conflicts", []) if item.get("severity") == "high"),
+        ])
         scoring = self._score_report(
             template=template,
             model_action=model_action,
@@ -222,13 +295,39 @@ class TradingRiskAnalysisService:
             emotion_state=emotion_state,
             timing=timing,
         )
+        gate_score = float(scoring["total_score"])
+        research_score = float(research_fusion["score"])
+        final_score = round(min(gate_score, research_score), 1)
+        scoring.update({
+            "gate_score": gate_score,
+            "research_score": research_score,
+            "research_confidence": research_fusion["confidence"],
+            "research_coverage": research_fusion["coverage"],
+            "total_score": final_score,
+            "label": self._score_label(
+                final_score,
+                buy_threshold=float(scoring["buy_score_threshold"]),
+                watch_threshold=float(scoring["watch_score_threshold"]),
+            ),
+        })
         source_payload["risk_report_score"] = scoring["total_score"]
+        source_payload["research_fusion"] = {
+            "score": research_score,
+            "coverage": research_fusion["coverage"],
+            "confidence": research_fusion["confidence"],
+            "market_regime": research_fusion["market_regime"],
+            "gate_passed": research_fusion["gate_passed"],
+            "question_coverage": research_fusion.get("question_coverage"),
+            "unknown_question_count": research_fusion.get("unknown_question_count"),
+        }
         can_buy = (
             model_action in BUY_ACTIONS
             and entry_signal["status"] == "confirmed"
             and evaluation.verdict != "block"
             and final_position_pct > 0
             and scoring["total_score"] >= scoring["buy_score_threshold"]
+            and research_fusion["gate_passed"]
+            and daily_data_ready
             and timing["allows_new_position"]
         )
         verdict = self._verdict(
@@ -240,6 +339,7 @@ class TradingRiskAnalysisService:
             self._text(core.get("one_sentence")),
             self._text(details.get("buy_reason")),
             self._text(signal_attribution.get("strongest_bullish_signal")),
+            *(research_fusion.get("bull_arguments") or [])[:2],
             *entry_signal["reasons"],
         ])
         add_conditions = self._add_conditions(
@@ -255,8 +355,42 @@ class TradingRiskAnalysisService:
         )
         emotion_label = EMOTION_LABELS.get(emotion_state, emotion_state)
         emotion_rule = next((rule for rule in evaluation.rules if rule.id == "emotion-state"), None)
-
-        return {
+        decision_sources = {
+            "query_id": analysis.get("query_id"),
+            "trace_id": analysis.get("trace_id"),
+            "query_source": "trading_risk",
+            "model_used": meta.get("model_used"),
+            "source_status": research_fusion["source_status"],
+            "data_quality": data_quality,
+            "research_coverage": research_fusion["coverage"],
+            "model_dimension_count": research_fusion["model_dimension_count"],
+            "enabled_dimension_count": research_fusion["enabled_dimension_count"],
+            "question_coverage": research_fusion.get("question_coverage"),
+            "unknown_question_count": research_fusion.get("unknown_question_count"),
+            "diagnostic_status": diagnostic_summary.get("status"),
+            "diagnostic_reason": diagnostic_summary.get("reason"),
+            "diagnostic_components": diagnostic_components,
+            "daily_data_ready": daily_data_ready,
+            "data_sources": research_fusion.get("data_sources") or [],
+            "dimensions": [
+                {
+                    "key": item.get("key"),
+                    "title": item.get("title"),
+                    "source": item.get("source"),
+                    "data_status": item.get("data_status"),
+                    "sources": item.get("sources") or [],
+                    "evidence": item.get("evidence") or [],
+                }
+                for item in research_fusion.get("dimensions") or []
+            ],
+        }
+        source_payload.update({
+            "trace_id": analysis.get("trace_id"),
+            "model_used": meta.get("model_used"),
+            "source_status": research_fusion["source_status"],
+            "diagnostic_status": diagnostic_summary.get("status"),
+        })
+        response = {
             "report_title": "交易纪律风险报告",
             "query_id": analysis.get("query_id"),
             "trace_id": analysis.get("trace_id"),
@@ -287,7 +421,10 @@ class TradingRiskAnalysisService:
                 "current_price": current_price,
                 "change_pct": self._number(meta.get("change_pct")),
                 "trend": self._text(summary.get("trend_prediction")) or "未知",
-                "summary": self._text(details.get("technical_analysis")) or "技术数据不足",
+                "summary": self._technical_summary(
+                    self._text(details.get("technical_analysis")),
+                    self._mapping(data_perspective.get("price_position")),
+                ),
                 "ma_analysis": self._text(details.get("ma_analysis")),
                 "volume_analysis": self._text(details.get("volume_analysis")),
                 "pattern_analysis": self._text(details.get("pattern_analysis")),
@@ -296,6 +433,7 @@ class TradingRiskAnalysisService:
                 "entry_signal": entry_signal,
                 "timing": timing,
                 "data_quality": data_quality,
+                "daily_data_ready": daily_data_ready,
             },
             "trade_plan": {
                 "entry_price": entry_price,
@@ -318,12 +456,17 @@ class TradingRiskAnalysisService:
                 "requires_cooldown": emotion_state in {"revenge", "fomo", "overconfident", "fatigued"},
             },
             "scoring": scoring,
+            "research_fusion": research_fusion,
+            "decision_sources": decision_sources,
             "template": template,
             "candidate": candidate.__dict__,
             "discipline": evaluation.as_dict(),
             "phase_decision": phase_decision,
             "checklist": checklist,
         }
+        if progress_callback:
+            progress_callback(96, "风控结论已生成，正在保存请求记录")
+        return response
 
     @staticmethod
     def _mapping(value: Any) -> dict[str, Any]:
@@ -352,6 +495,38 @@ class TradingRiskAnalysisService:
     def _positive_number(cls, value: Any) -> Optional[float]:
         number = cls._number(value)
         return number if number is not None and number > 0 else None
+
+    @staticmethod
+    def _daily_data_ready(component: dict[str, Any]) -> bool:
+        status = str(component.get("status") or "").strip().lower()
+        details = component.get("details") if isinstance(component.get("details"), dict) else {}
+        input_status = str(details.get("analysis_input_status") or "").strip().lower()
+        if input_status in {"missing", "fetch_failed", "not_supported"}:
+            return False
+        if status == "ok":
+            return True
+        if status == "degraded":
+            return input_status in {"available", "fallback", "stale", "estimated", "partial", ""}
+        return False
+
+    @classmethod
+    def _technical_summary(
+        cls,
+        technical_analysis: str,
+        price_position: dict[str, Any],
+    ) -> str:
+        if technical_analysis:
+            return technical_analysis
+        values = []
+        for label, key in (("MA5", "ma5"), ("MA10", "ma10"), ("MA20", "ma20")):
+            number = cls._number(price_position.get(key))
+            if number is not None:
+                values.append(f"{label}={number:.2f}")
+        status = cls._text(price_position.get("bias_status"))
+        if values:
+            suffix = f"；{status}" if status else ""
+            return f"日线均线数据已载入：{', '.join(values)}{suffix}"
+        return "技术数据不足"
 
     @classmethod
     def _price_range(cls, value: Any) -> tuple[Optional[float], Optional[float]]:
@@ -628,6 +803,14 @@ class TradingRiskAnalysisService:
             "watch_score_threshold": watch_threshold,
             "sections": section_scores,
         }
+
+    @staticmethod
+    def _score_label(score: float, *, buy_threshold: float, watch_threshold: float) -> str:
+        if score >= buy_threshold:
+            return "高分候选"
+        if score >= watch_threshold:
+            return "观察候选"
+        return "风险回避"
 
     @staticmethod
     def _verdict(*, model_action: str, can_buy: bool, evaluation_verdict: str) -> str:

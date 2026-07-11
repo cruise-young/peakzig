@@ -1142,7 +1142,23 @@ def _reconcile_daily_provider_with_analysis_input(
     context_snapshot: Dict[str, Any],
 ) -> RunDiagnosticComponent:
     input_block = _analysis_input_block(context_snapshot, "daily_bars")
+    input_status = str(input_block.get("status") or "").strip()
     input_message = _analysis_input_status_message(input_block)
+    if input_status == "available" and component.status == "unknown":
+        details = {
+            "analysis_input_block": "daily_bars",
+            "analysis_input_status": input_status,
+            "analysis_input_source": input_block.get("source"),
+            "record_count": input_block.get("record_count"),
+            "evidence_scope": "analysis_input",
+        }
+        return _component(
+            component.key,
+            component.label,
+            "ok",
+            "日线数据已从本地持久化数据载入分析输入",
+            details,
+        )
     if not input_message or component.status not in {"ok", "degraded"}:
         return component
 
