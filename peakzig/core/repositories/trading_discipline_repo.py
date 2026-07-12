@@ -119,6 +119,19 @@ class TradingDisciplineRepository:
             session.refresh(row)
             return row
 
+    def next_risk_request_record_sequence(self, prefix: str) -> int:
+        with self.db.get_session() as session:
+            record_ids = session.execute(
+                select(TradingRiskRequestRecord.record_id)
+                .where(TradingRiskRequestRecord.record_id.like(f"{prefix}%"))
+            ).scalars().all()
+        sequences = []
+        for record_id in record_ids:
+            suffix = str(record_id or "")[len(prefix):]
+            if len(suffix) == 2 and suffix.isdigit():
+                sequences.append(int(suffix))
+        return max(sequences, default=0) + 1
+
     def get_risk_request(self, request_id: int) -> Optional[TradingRiskRequestRecord]:
         with self.db.get_session() as session:
             return session.get(TradingRiskRequestRecord, request_id)

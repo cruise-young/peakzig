@@ -11,20 +11,25 @@ import re
 from collections.abc import Mapping
 from typing import Any, Optional
 
-from peakzig.core.services.trading_decision_questionnaire import QUESTION_BANK
+from peakzig.core.services.trading_decision_questionnaire import (
+    MANDATORY_DIMENSION_KEYS,
+    QUESTION_BANK,
+)
 
 
 RESEARCH_DIMENSION_KEYS = (
     "technical",
     "fundamental",
-    "valuation",
     "money_flow",
     "sentiment",
+    "valuation",
     "moat",
     "business_model",
     "industry",
     "supply_chain",
 )
+
+MANDATORY_RESEARCH_DIMENSION_KEYS = MANDATORY_DIMENSION_KEYS
 
 RESEARCH_DIMENSION_TITLES = {
     "technical": "技术面",
@@ -127,6 +132,8 @@ class TradingDecisionFusionService:
         change_pct: Optional[float] = None,
         entry_low: Optional[float] = None,
         entry_high: Optional[float] = None,
+        technical_context: Optional[Mapping[str, Any]] = None,
+        intelligence_evidence: Optional[list[Mapping[str, Any]]] = None,
     ) -> dict[str, Any]:
         matrix = self._mapping(raw_matrix)
         regime = self._regime(matrix.get("market_regime"))
@@ -139,6 +146,8 @@ class TradingDecisionFusionService:
             dashboard=dashboard,
             catalysts=catalysts,
             news_risks=news_risks,
+            technical_context=technical_context,
+            intelligence_evidence=intelligence_evidence,
         )
         fallback_checks = self._fallback_checks(
             details=details,
@@ -152,6 +161,8 @@ class TradingDecisionFusionService:
             entry_high=entry_high,
             stop_loss=stop_loss,
             take_profit=take_profit,
+            technical_context=technical_context,
+            intelligence_evidence=intelligence_evidence,
         )
 
         dimensions: list[dict[str, Any]] = []
@@ -256,6 +267,22 @@ class TradingDecisionFusionService:
             for check in item.get("checks") or []
             if check.get("status") == "unknown"
         )
+        mandatory_dimensions = [
+            item for item in dimensions if item.get("key") in MANDATORY_RESEARCH_DIMENSION_KEYS
+        ]
+        mandatory_question_count = sum(int(item.get("question_count") or 0) for item in mandatory_dimensions)
+        mandatory_supported_count = sum(
+            int(item.get("supported_question_count") or 0) for item in mandatory_dimensions
+        )
+        mandatory_question_coverage = (
+            mandatory_supported_count / mandatory_question_count * 100.0 if mandatory_question_count else 0.0
+        )
+        mandatory_unknown_count = sum(
+            1
+            for item in mandatory_dimensions
+            for check in item.get("checks") or []
+            if check.get("status") == "unknown"
+        )
         gate_reasons: list[str] = []
         if coverage < minimum_coverage:
             gate_reasons.append(f"证据覆盖率 {coverage:.1f}% 低于模板下限 {minimum_coverage:.1f}%")
@@ -264,12 +291,11 @@ class TradingDecisionFusionService:
             gate_reasons.append("存在未充分解决的严重多空冲突")
         if answer_coverage < 100.0:
             gate_reasons.append(f"九维必答问题结构完整率仅 {answer_coverage:.1f}%")
-        if question_coverage < 100.0:
+        if mandatory_question_coverage < 100.0:
             gate_reasons.append(
-                f"九维问题证据覆盖率仅 {question_coverage:.1f}%，仍有 {unknown_question_count} 项未核验"
+                "技术面、基本面、资金面和市场情绪必填证据覆盖率仅 "
+                f"{mandatory_question_coverage:.1f}%，仍有 {mandatory_unknown_count} 项未核验"
             )
-        if critical_question_coverage < 100.0:
-            gate_reasons.append(f"关键问题证据覆盖率仅 {critical_question_coverage:.1f}%")
         gate_passed = not gate_reasons
 
         return {
@@ -291,6 +317,10 @@ class TradingDecisionFusionService:
             "answer_coverage": round(answer_coverage, 1),
             "question_coverage": round(question_coverage, 1),
             "critical_question_coverage": round(critical_question_coverage, 1),
+            "mandatory_question_count": mandatory_question_count,
+            "mandatory_supported_count": mandatory_supported_count,
+            "mandatory_unknown_count": mandatory_unknown_count,
+            "mandatory_question_coverage": round(mandatory_question_coverage, 1),
             "dimensions": dimensions,
             "bull_arguments": bull_arguments,
             "bear_arguments": bear_arguments,
@@ -298,7 +328,11 @@ class TradingDecisionFusionService:
             "conflict_resolution": conflict_resolution,
             "risk_cross_validation": risk_cross_validation,
             "scenarios": scenarios,
-            "data_sources": self._data_sources(matrix.get("data_sources"), details.get("data_sources")),
+            "data_sources": self._data_sources(
+                matrix.get("data_sources"),
+                details.get("data_sources"),
+                intelligence_evidence=intelligence_evidence,
+            ),
             "advisory_vetoes": advisory_vetoes,
             "data_quality": data_quality,
         }
@@ -482,7 +516,7 @@ class TradingDecisionFusionService:
                 {
                     "key": check_key,
                     "question": str(contract["question"]),
-                    "critical": bool(contract.get("critical", True)),
+                    "critical": key in MANDATORY_RESEARCH_DIMENSION_KEYS or bool(contract.get("critical", True)),
                     "status": status,
                     "answer": answer,
                     "value": value,
@@ -525,11 +559,26 @@ class TradingDecisionFusionService:
         dashboard: Mapping[str, Any],
         catalysts: list[str],
         news_risks: list[str],
+        technical_context: Optional[Mapping[str, Any]],
+        intelligence_evidence: Optional[list[Mapping[str, Any]]],
     ) -> dict[str, dict[str, Any]]:
         technical_text = " ".join(
             cls._text(details.get(key))
             for key in ("technical_analysis", "ma_analysis", "volume_analysis", "pattern_analysis")
         )
+        context = cls._mapping(technical_context)
+        price_position = cls._mapping(context.get("price_position"))
+        indicators = cls._mapping(context.get("technical_indicators"))
+        volume_context = cls._mapping(context.get("volume_analysis"))
+        context_parts = [
+            cls._text(price_position.get("bias_status")),
+            cls._text(indicators.get("trend_status")),
+            cls._text(indicators.get("ma_alignment")),
+            cls._text(indicators.get("macd_signal")),
+            cls._text(volume_context.get("volume_status")),
+            cls._text(volume_context.get("volume_trend")),
+        ]
+        technical_text = " ".join(item for item in (technical_text, *context_parts) if item)
         technical_score = {"confirmed": 85.0, "pending": 50.0, "absent": 25.0}.get(
             str(entry_signal.get("status") or ""),
             50.0,
@@ -553,6 +602,17 @@ class TradingDecisionFusionService:
             )
             if item
         )
+        community_items = [
+            cls._mapping(item)
+            for item in (intelligence_evidence or [])
+            if cls._text(cls._mapping(item).get("dimension")) == "community_sentiment"
+        ]
+        community_text = " ".join(
+            cls._text(item.get("title") or item.get("snippet"))
+            for item in community_items[:5]
+            if cls._text(item.get("title") or item.get("snippet"))
+        )
+        sentiment_text = " ".join(item for item in (sentiment_text, community_text) if item)
         sentiment_score = 55.0 + min(20.0, len(catalysts) * 5.0) - min(30.0, len(news_risks) * 7.5)
         sentiment_score += cls._text_bias(sentiment_text)
 
@@ -572,7 +632,7 @@ class TradingDecisionFusionService:
                 sentiment_score,
                 "消息与市场情绪",
                 "available" if sentiment_text else "partial",
-                evidence=catalysts,
+                evidence=[*catalysts, *(cls._text(item.get("title")) for item in community_items[:5])],
                 risks=news_risks,
             ),
             "moat": cls._fallback_text_payload("", "护城河"),
@@ -596,6 +656,8 @@ class TradingDecisionFusionService:
         entry_high: Optional[float],
         stop_loss: Optional[float],
         take_profit: Optional[float],
+        technical_context: Optional[Mapping[str, Any]],
+        intelligence_evidence: Optional[list[Mapping[str, Any]]],
     ) -> dict[str, dict[str, dict[str, Any]]]:
         result: dict[str, dict[str, dict[str, Any]]] = {key: {} for key in RESEARCH_DIMENSION_KEYS}
         technical = cls._text(details.get("technical_analysis"))
@@ -611,6 +673,30 @@ class TradingDecisionFusionService:
         sentiment_summary = cls._text(intelligence.get("sentiment_summary")) or market_sentiment
         earnings_outlook = cls._text(intelligence.get("earnings_outlook"))
         source = ["本次Agent报告"]
+        context = cls._mapping(technical_context)
+        price_position = cls._mapping(context.get("price_position"))
+        indicators = cls._mapping(context.get("technical_indicators"))
+        volume_context = cls._mapping(context.get("volume_analysis"))
+        computed_source = ["本次日线技术计算"]
+        community_items = [
+            cls._mapping(item)
+            for item in (intelligence_evidence or [])
+            if cls._text(cls._mapping(item).get("dimension")) == "community_sentiment"
+        ]
+        community_sources = [
+            " · ".join(
+                item for item in (
+                    cls._text(payload.get("source")),
+                    cls._text(payload.get("url")),
+                ) if item
+            )
+            for payload in community_items[:5]
+        ]
+        community_answer = "；".join(
+            f"[{cls._text(payload.get('source')) or '财经社区'}] {cls._text(payload.get('title') or payload.get('snippet'))}"
+            for payload in community_items[:5]
+            if cls._text(payload.get("title") or payload.get("snippet"))
+        )
 
         if current_price:
             change_text = f"，涨跌幅 {change_pct:.2f}%" if change_pct is not None else ""
@@ -620,24 +706,67 @@ class TradingDecisionFusionService:
                 logic="当前价用于计算目标空间、止损距离和均线位置。",
                 sources=["本次行情输入"],
             )
-        if ma_analysis:
+        ma_parts = []
+        for label, key in (("MA5", "ma5"), ("MA10", "ma10"), ("MA20", "ma20"), ("MA60", "ma60")):
+            value = cls._number(price_position.get(key))
+            if value is not None and value > 0:
+                ma_parts.append(f"{label}={value:.2f}")
+        bias_status = cls._text(price_position.get("bias_status"))
+        computed_ma = "，".join(ma_parts) + (f"；{bias_status}" if bias_status else "")
+        if computed_ma:
+            result["technical"]["moving_averages"] = cls._known_check(
+                computed_ma,
+                value=" / ".join(ma_parts),
+                logic="均线由本次载入的日线序列直接计算，价格位置用于判断趋势与追高风险。",
+                sources=computed_source,
+            )
+        elif ma_analysis:
             result["technical"]["moving_averages"] = cls._known_check(
                 ma_analysis,
                 logic="依据本次日线均线结构判断趋势和入场位置。",
                 sources=source,
             )
-        macd_text = cls._matching_text(" ".join((technical, pattern)), ("macd", "dif", "dea", "金叉", "死叉"))
+        macd_parts = []
+        for label, key in (("DIF", "macd_dif"), ("DEA", "macd_dea"), ("柱体", "macd_bar")):
+            value = cls._number(indicators.get(key))
+            if value is not None:
+                macd_parts.append(f"{label}={value:.4f}")
+        macd_status = cls._text(indicators.get("macd_status"))
+        macd_signal = cls._text(indicators.get("macd_signal"))
+        computed_macd = "，".join([*macd_parts, *[item for item in (macd_status, macd_signal) if item]])
+        macd_text = computed_macd or cls._matching_text(" ".join((technical, pattern)), ("macd", "dif", "dea", "金叉", "死叉"))
         if macd_text:
             result["technical"]["macd"] = cls._known_check(macd_text, logic="MACD用于验证趋势动量和拐点。", sources=source)
-        if volume:
-            result["technical"]["volume_turnover"] = cls._known_check(volume, logic="量能与换手用于确认价格信号可靠性。", sources=source)
-            result["money_flow"]["turnover_structure"] = cls._known_check(volume, logic="成交结构用于判断资金参与强度。", sources=source)
-            result["money_flow"]["price_volume"] = cls._known_check(volume, logic="比较价格方向与成交变化以识别确认或背离。", sources=source)
+            if computed_macd:
+                result["technical"]["macd"]["sources"] = computed_source
+        volume_parts = []
+        for label, key in (("实时量比", "volume_ratio"), ("5日量比", "volume_ratio_5d"), ("换手率", "turnover_rate")):
+            value = cls._number(volume_context.get(key))
+            if value is not None:
+                suffix = "%" if key == "turnover_rate" else ""
+                volume_parts.append(f"{label}={value:.2f}{suffix}")
+        volume_parts.extend(
+            item for item in (
+                cls._text(volume_context.get("volume_status")),
+                cls._text(volume_context.get("volume_trend")),
+            ) if item
+        )
+        computed_volume = "，".join(volume_parts)
+        volume_text = computed_volume or volume
+        if volume_text:
+            volume_source = computed_source if computed_volume else source
+            result["technical"]["volume_turnover"] = cls._known_check(volume_text, logic="量能与换手用于确认价格信号可靠性。", sources=volume_source)
+            result["money_flow"]["turnover_structure"] = cls._known_check(volume_text, logic="成交结构用于判断资金参与强度。", sources=volume_source)
+            result["money_flow"]["price_volume"] = cls._known_check(volume_text, logic="比较价格方向与成交变化以识别确认或背离。", sources=volume_source)
         support_parts = []
-        if entry_low:
-            support_parts.append(f"候选支撑/入场下沿 {entry_low:.2f}")
-        if entry_high:
-            support_parts.append(f"候选压力/入场上沿 {entry_high:.2f}")
+        computed_support = cls._number(price_position.get("support_level"))
+        computed_resistance = cls._number(price_position.get("resistance_level"))
+        support_level = computed_support if computed_support and computed_support > 0 else entry_low
+        resistance_level = computed_resistance if computed_resistance and computed_resistance > 0 else entry_high
+        if support_level:
+            support_parts.append(f"关键支撑 {support_level:.2f}")
+        if resistance_level:
+            support_parts.append(f"关键压力 {resistance_level:.2f}")
         if stop_loss:
             support_parts.append(f"失效位 {stop_loss:.2f}")
         if take_profit:
@@ -646,8 +775,8 @@ class TradingDecisionFusionService:
             result["technical"]["support_resistance"] = cls._known_check(
                 "；".join(support_parts),
                 value=" / ".join(support_parts),
-                logic="由Agent交易区间和纪律价格关系生成，执行前仍需价格确认。",
-                sources=source,
+                logic="优先使用本次日线计算的支撑压力，并结合Agent止盈止损交叉验证。",
+                sources=computed_source if computed_support or computed_resistance else source,
             )
         trigger_reasons = cls._text_list(entry_signal.get("reasons"))
         trigger_label = cls._text(entry_signal.get("label"))
@@ -690,6 +819,19 @@ class TradingDecisionFusionService:
                 logic="重大风险由消息与基本面交叉验证。",
                 sources=source,
                 status="risk",
+            )
+        if community_answer:
+            result["sentiment"]["market_divergence"] = cls._known_check(
+                community_answer,
+                logic="社区观点用于识别市场分歧，必须与价格、资金和公告交叉验证。",
+                sources=community_sources,
+                status="partial",
+            )
+            result["sentiment"]["crowding"] = cls._known_check(
+                f"已检索 {len(community_items)} 条社区观点；热度仅作为拥挤度线索，不直接触发交易。",
+                logic="社区讨论数量与观点集中度只能作为情绪拥挤的辅助证据。",
+                sources=community_sources,
+                status="partial",
             )
 
         valuation_text = cls._matching_text(" ".join((fundamental, highlights)), ("估值", "pe", "pb", "ps", "市盈", "市净", "市销"))
@@ -746,6 +888,38 @@ class TradingDecisionFusionService:
         if chain_text:
             for check_key in ("upstream", "downstream", "inventory_capacity"):
                 result["supply_chain"][check_key] = cls._known_check(chain_text, logic="产业链事实需按环节进一步核验。", sources=source, status="partial")
+
+        # 资金面和市场情绪属于执行前强制回答项。检索没有取得可验证数据时，
+        # 仍逐题给出明确的保守结论，但保持 partial，避免把“未取得数据”计为已核验。
+        required_gap_answers = {
+            "money_flow": {
+                "main_flow": "本次未获得可验证的主力、超大单及近5日净流入序列，资金方向无法确认，不能作为买入依据。",
+                "institutional_flow": "本次未获得北向、机构、ETF或融资资金的可比数据，暂不能确认机构资金共振。",
+                "turnover_structure": "本次未获得可用于近5日和近20日比较的完整成交额与换手序列，异常放量状态无法确认。",
+                "price_volume": "本次缺少完整量价对照数据，无法确认当前走势属于量价确认、背离还是衰竭。",
+                "flow_sustainability": "本次未获得连续资金流序列，无法判断资金变化是持续流入还是单日事件驱动。",
+                "holding_cost": "本次未获得筹码分布、成交密集区和获利盘数据，筹码成本结构无法确认。",
+            },
+            "sentiment": {
+                "sector_heat": "本次未获得板块近5日相对强度、涨停扩散和上涨广度数据，板块热度无法确认。",
+                "market_sentiment": "本次未获得指数成交、涨跌家数和赚钱效应的完整数据，整体风险偏好无法确认。",
+                "catalysts": "本次检索未发现带日期和来源、且可验证的新增催化，当前按无明确催化处理。",
+                "priced_in": "本次缺少消息发布前后的价格与成交对照，无法判断利好是否兑现，按追高风险未排除处理。",
+                "market_divergence": "本次缺少价格、资金、消息与社区观点的完整交叉证据，无法确认多空分歧来源。",
+                "crowding": "本次缺少连涨、换手、板块拥挤度和社区热度的可比数据，无法排除交易拥挤与情绪退潮风险。",
+            },
+        }
+        for dimension_key, answers in required_gap_answers.items():
+            for check_key, answer in answers.items():
+                result[dimension_key].setdefault(
+                    check_key,
+                    cls._known_check(
+                        answer,
+                        logic="该项已完成检索，但证据不足；执行决策必须保守处理并等待可验证数据补齐。",
+                        sources=["本次数据源与联网检索状态"],
+                        status="partial",
+                    ),
+                )
         return result
 
     @classmethod
@@ -961,7 +1135,13 @@ class TradingDecisionFusionService:
         return result
 
     @classmethod
-    def _data_sources(cls, raw: Any, report_sources: Any) -> list[dict[str, Any]]:
+    def _data_sources(
+        cls,
+        raw: Any,
+        report_sources: Any,
+        *,
+        intelligence_evidence: Optional[list[Mapping[str, Any]]] = None,
+    ) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
         if isinstance(raw, list):
             for item in raw:
@@ -984,6 +1164,17 @@ class TradingDecisionFusionService:
         report_text = cls._text(report_sources)
         if report_text and all(item.get("source") != report_text for item in result):
             result.append({"data_point": "报告数据源", "source": report_text, "date": "", "value": ""})
+        for item in intelligence_evidence or []:
+            payload = cls._mapping(item)
+            if cls._text(payload.get("dimension")) != "community_sentiment":
+                continue
+            result.append({
+                "data_point": "社区观点",
+                "source": cls._text(payload.get("source") or payload.get("provider")),
+                "date": cls._text(payload.get("published_date")),
+                "value": cls._text(payload.get("title")),
+                "url": cls._text(payload.get("url")),
+            })
         return result[:20]
 
     @classmethod

@@ -3,7 +3,12 @@
 
 from types import SimpleNamespace
 
-from peakzig.core.analyzer import AnalysisResult, _capital_flow_bias, stabilize_decision_with_structure
+from peakzig.core.analyzer import (
+    AnalysisResult,
+    _capital_flow_bias,
+    fill_price_position_if_needed,
+    stabilize_decision_with_structure,
+)
 
 
 def _result(
@@ -58,6 +63,60 @@ def _unsupported_fund_flow() -> dict:
 
 def _unsupported_fund_flow_caps() -> dict:
     return {"capital_flow": {"status": "NOT_SUPPORTED", "data": {"stock_flow": {"main_net_inflow": 0}}}}
+
+
+def test_daily_trend_data_backfills_complete_technical_context() -> None:
+    result = _result(
+        decision_type="hold",
+        operation_advice="观望",
+        score=42,
+        current_price=47.8,
+    )
+    trend = SimpleNamespace(
+        ma5=53.79,
+        ma10=57.11,
+        ma20=60.18,
+        ma60=63.2,
+        bias_ma5=-11.14,
+        bias_ma10=-16.3,
+        bias_ma20=-20.57,
+        current_price=47.8,
+        support_levels=[47.77],
+        resistance_levels=[53.79],
+        trend_status=SimpleNamespace(value="强势空头"),
+        ma_alignment="MA5 < MA10 < MA20 < MA60",
+        trend_strength=82,
+        macd_dif=-2.1321,
+        macd_dea=-1.8842,
+        macd_bar=-0.4958,
+        macd_status=SimpleNamespace(value="空头"),
+        macd_signal="DIF低于DEA，空头延续",
+        rsi_6=18.2,
+        rsi_12=25.82,
+        rsi_24=32.1,
+        rsi_status=SimpleNamespace(value="超卖"),
+        rsi_signal="短线超卖",
+        buy_signal=SimpleNamespace(value="观望"),
+        signal_score=20,
+        signal_reasons=[],
+        risk_factors=["均线空头"],
+        volume_ratio_5d=1.35,
+        volume_status=SimpleNamespace(value="放量下跌"),
+        volume_trend="成交量高于5日均量",
+    )
+
+    fill_price_position_if_needed(
+        result,
+        trend,
+        {"price": 47.8, "volume_ratio": 1.2, "turnover_rate": 3.4},
+    )
+
+    context = result.dashboard["data_perspective"]
+    assert context["price_position"]["ma60"] == 63.2
+    assert context["technical_indicators"]["macd_dif"] == -2.1321
+    assert context["technical_indicators"]["rsi_12"] == 25.82
+    assert context["volume_analysis"]["volume_ratio_5d"] == 1.35
+    assert context["volume_analysis"]["turnover_rate"] == 3.4
 
 
 def test_capital_flow_bias_is_unavailable_when_stock_flow_data_is_missing() -> None:

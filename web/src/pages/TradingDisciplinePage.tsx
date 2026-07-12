@@ -9,12 +9,12 @@ import {
   ChevronRight,
   Database,
   Download,
+  ExternalLink,
   FileCheck2,
   Gauge,
   History,
   ImageDown,
   ListChecks,
-  Newspaper,
   RefreshCw,
   Save,
   Send,
@@ -46,17 +46,20 @@ import { getParsedApiError } from '../api/error';
 import { AppPage, Badge, Button, Checkbox, InlineAlert, Input, Select } from '../components/common';
 import { ResponsibilityChain } from '../components/discipline/ResponsibilityChain';
 import { resolveTradeDecisionIntent } from '../utils/tradeDecisionIntent';
+import { buildRiskImageFilename } from '../utils/tradingRiskRecord';
 
 type PageTab = 'decision' | 'requests' | 'template' | 'settings' | 'plans';
 type HoldingPeriod = '3d' | '5d' | '10d' | 'swing';
 type EmotionState = NonNullable<TradeCandidateInput['emotionState']>;
 type ExecutionPlanDraft = {
   buyTime: string;
-  positionPct: string;
+  buyLots: string;
+  buyPrice: string;
   finalReason: string;
   takeProfit: string;
   stopLoss: string;
 };
+type ExecutionPlanFieldErrors = Partial<Record<keyof ExecutionPlanDraft, string>>;
 
 const VERDICT_META = {
   pass: { label: '通过', badge: 'success' as const },
@@ -72,6 +75,30 @@ const RISK_VERDICT_META = {
 };
 
 const MARKET_REGIME_LABELS = { bull: '偏强 / 牛市', neutral: '震荡 / 中性', bear: '偏弱 / 熊市' } as const;
+const RESEARCH_DIMENSION_ORDER = [
+  'technical', 'fundamental', 'money_flow', 'sentiment', 'valuation',
+  'moat', 'business_model', 'industry', 'supply_chain',
+] as const;
+const MANDATORY_RESEARCH_DIMENSIONS = new Set(RESEARCH_DIMENSION_ORDER.slice(0, 4));
+const COLLAPSE_WITHOUT_EVIDENCE = new Set(['valuation', 'moat', 'business_model', 'industry', 'supply_chain']);
+const REQUIRED_GAP_ANSWERS: Record<string, Record<string, string>> = {
+  money_flow: {
+    main_flow: '本次未获得可验证的主力、超大单及近5日净流入序列，资金方向无法确认，不能作为买入依据。',
+    institutional_flow: '本次未获得北向、机构、ETF或融资资金的可比数据，暂不能确认机构资金共振。',
+    turnover_structure: '本次未获得可用于近5日和近20日比较的完整成交额与换手序列，异常放量状态无法确认。',
+    price_volume: '本次缺少完整量价对照数据，无法确认当前走势属于量价确认、背离还是衰竭。',
+    flow_sustainability: '本次未获得连续资金流序列，无法判断资金变化是持续流入还是单日事件驱动。',
+    holding_cost: '本次未获得筹码分布、成交密集区和获利盘数据，筹码成本结构无法确认。',
+  },
+  sentiment: {
+    sector_heat: '本次未获得板块近5日相对强度、涨停扩散和上涨广度数据，板块热度无法确认。',
+    market_sentiment: '本次未获得指数成交、涨跌家数和赚钱效应的完整数据，整体风险偏好无法确认。',
+    catalysts: '本次检索未发现带日期和来源、且可验证的新增催化，当前按无明确催化处理。',
+    priced_in: '本次缺少消息发布前后的价格与成交对照，无法判断利好是否兑现，按追高风险未排除处理。',
+    market_divergence: '本次缺少价格、资金、消息与社区观点的完整交叉证据，无法确认多空分歧来源。',
+    crowding: '本次缺少连涨、换手、板块拥挤度和社区热度的可比数据，无法排除交易拥挤与情绪退潮风险。',
+  },
+};
 const RESEARCH_DIRECTION_META = {
   bullish: { label: '看多', badge: 'success' as const },
   bearish: { label: '看空', badge: 'danger' as const },
@@ -94,6 +121,7 @@ const REQUEST_STATUS_META: Record<string, { label: string; badge: 'default' | 'i
   processing: { label: '分析中', badge: 'info' },
   cancel_requested: { label: '正在中断', badge: 'warning' },
   completed: { label: '已完成', badge: 'success' },
+  executed: { label: '已执行', badge: 'info' },
   failed: { label: '失败', badge: 'danger' },
   cancelled: { label: '已中断', badge: 'default' },
   interrupted: { label: '服务中断', badge: 'warning' },
@@ -102,7 +130,8 @@ const REQUEST_STATUS_META: Record<string, { label: string; badge: 'default' | 'i
 const REQUEST_PAGE_SIZE = 10;
 const EMPTY_EXECUTION_PLAN: ExecutionPlanDraft = {
   buyTime: '',
-  positionPct: '',
+  buyLots: '',
+  buyPrice: '',
   finalReason: '',
   takeProfit: '',
   stopLoss: '',
@@ -126,6 +155,37 @@ const numberValue = (value: string): number | null => {
 
 const displayNumber = (value: number | null | undefined, digits = 2) =>
   value == null || !Number.isFinite(value) ? '-' : value.toFixed(digits);
+
+const inputNumber = (value: number | null | undefined) =>
+  value == null || !Number.isFinite(value) || value <= 0 ? '' : String(value);
+
+const executionDraftFromReport = (report: TradingRiskAnalysis): ExecutionPlanDraft => ({
+  ...EMPTY_EXECUTION_PLAN,
+  buyPrice: inputNumber(report.technical.currentPrice || report.tradePlan.entryPrice),
+  stopLoss: inputNumber(report.tradePlan.stopLoss),
+  takeProfit: inputNumber(report.tradePlan.takeProfit),
+});
+
+const relativeChangeHint = (value: string, base: string | number | null | undefined, baseLabel: string) => {
+  const parsedValue = numberValue(value);
+  const parsedBase = typeof base === 'string' ? numberValue(base) : base;
+  if (parsedValue == null || parsedBase == null || !Number.isFinite(parsedBase) || parsedBase <= 0) return undefined;
+  const changePct = (parsedValue / parsedBase - 1) * 100;
+  return `相对${baseLabel} ${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%`;
+};
+
+const displayDuration = (milliseconds: number | null | undefined) => {
+  if (milliseconds == null || !Number.isFinite(milliseconds)) return '-';
+  const seconds = Math.max(0, milliseconds) / 1000;
+  return seconds < 60 ? `${seconds.toFixed(1)} 秒` : `${Math.floor(seconds / 60)} 分 ${Math.round(seconds % 60)} 秒`;
+};
+
+const requestDurationMs = (request: TradingRiskRequestRecord) => {
+  if (!request.startedAt) return null;
+  const end = request.completedAt || request.updatedAt;
+  const duration = new Date(end).getTime() - new Date(request.startedAt).getTime();
+  return Number.isFinite(duration) && duration >= 0 ? duration : null;
+};
 
 const profileChain = (
   profile: DisciplineProfileResponse | null,
@@ -262,9 +322,13 @@ const TradingDisciplinePage: React.FC = () => {
   const [message, setMessage] = useState<string | null>(null);
   const [reportAction, setReportAction] = useState<'markdown' | 'image' | 'feishu' | null>(null);
   const [executionDraft, setExecutionDraft] = useState<ExecutionPlanDraft>(EMPTY_EXECUTION_PLAN);
+  const [executionFieldErrors, setExecutionFieldErrors] = useState<ExecutionPlanFieldErrors>({});
+  const [executionError, setExecutionError] = useState<string | null>(null);
+  const [executionMessage, setExecutionMessage] = useState<string | null>(null);
   const [focusReportActions, setFocusReportActions] = useState(false);
   const reportActionsRef = useRef<HTMLElement | null>(null);
   const reportRef = useRef<HTMLElement | null>(null);
+  const executionSectionRef = useRef<HTMLElement | null>(null);
 
   const loadRiskRequests = useCallback(async (page: number, restoreInFlight = false) => {
     setRequestsLoading(true);
@@ -350,6 +414,12 @@ const TradingDisciplinePage: React.FC = () => {
     () => (riskReport?.template.sections || reportTemplate?.sections || []).filter((section) => section.enabled),
     [riskReport, reportTemplate],
   );
+  const orderedResearchDimensions = useMemo(() => {
+    const dimensions = [...(riskReport?.researchFusion.dimensions || [])];
+    return dimensions.sort((left, right) => (
+      RESEARCH_DIMENSION_ORDER.indexOf(left.key) - RESEARCH_DIMENSION_ORDER.indexOf(right.key)
+    ));
+  }, [riskReport]);
 
   const updateProfileField = <K extends keyof DisciplineProfileSettings>(
     key: K,
@@ -368,6 +438,9 @@ const TradingDisciplinePage: React.FC = () => {
     setRiskReport(null);
     setEvaluation(null);
     setExecutionDraft(EMPTY_EXECUTION_PLAN);
+    setExecutionFieldErrors({});
+    setExecutionError(null);
+    setExecutionMessage(null);
     try {
       const request = await disciplineApi.submitRiskRequest({
         stockCode: stockCode.trim(),
@@ -377,7 +450,7 @@ const TradingDisciplinePage: React.FC = () => {
       });
       setActiveRiskRequest(request);
       setSelectedRiskRequest(request);
-      setMessage(`风控请求 #${request.id} 已提交。`);
+      setMessage(`风控请求 ${request.recordId} 已提交。`);
       void loadRiskRequests(1);
     } catch (err) {
       setError(getParsedApiError(err).message || '交易纪律风险报告生成失败');
@@ -391,7 +464,10 @@ const TradingDisciplinePage: React.FC = () => {
     setEvaluation(result.discipline);
     setReportTemplate(result.template);
     setTemplateDraft(result.template);
-    setExecutionDraft(EMPTY_EXECUTION_PLAN);
+    setExecutionDraft(executionDraftFromReport(result));
+    setExecutionFieldErrors({});
+    setExecutionError(null);
+    setExecutionMessage(null);
   }, []);
 
   const activeRequestId = activeRiskRequest?.id;
@@ -411,7 +487,7 @@ const TradingDisciplinePage: React.FC = () => {
         if (next.status === 'completed' && next.result) {
           hydrateRiskReport(next.result);
           setAnalyzing(false);
-          setMessage(`风控请求 #${next.id} 已完成并留痕。`);
+          setMessage(`风控请求 ${next.recordId} 已完成并留痕。`);
           void loadRiskRequests(requestPage);
         } else if (next.status === 'failed') {
           setAnalyzing(false);
@@ -521,6 +597,7 @@ const TradingDisciplinePage: React.FC = () => {
   } : current);
 
   const reportRequestId = selectedRiskRequest?.result ? selectedRiskRequest.id : null;
+  const reportRecordId = selectedRiskRequest?.result ? selectedRiskRequest.recordId : null;
 
   const downloadRiskMarkdown = async () => {
     if (!reportRequestId || !riskReport) return;
@@ -557,7 +634,7 @@ const TradingDisciplinePage: React.FC = () => {
       });
       const anchor = document.createElement('a');
       anchor.href = dataUrl;
-      anchor.download = `交易风控-${riskReport.stockCode}-${reportRequestId || 'report'}.png`;
+      anchor.download = buildRiskImageFilename(reportRecordId, riskReport.stockCode);
       anchor.click();
       setMessage('风控报告图片已导出。');
     } catch (err) {
@@ -606,36 +683,75 @@ const TradingDisciplinePage: React.FC = () => {
     setPlans(result.items);
   };
 
+  const updateExecutionField = (key: keyof ExecutionPlanDraft, value: string) => {
+    setExecutionDraft((current) => ({ ...current, [key]: value }));
+    setExecutionFieldErrors((current) => {
+      if (!current[key]) return current;
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
+    setExecutionError(null);
+    setExecutionMessage(null);
+  };
+
   const createPlan = async () => {
     if (!tradeDraft || !riskReport) return;
-    const positionPct = numberValue(executionDraft.positionPct);
+    const buyLots = numberValue(executionDraft.buyLots);
+    const buyPrice = numberValue(executionDraft.buyPrice);
     const stopLoss = numberValue(executionDraft.stopLoss);
     const takeProfit = numberValue(executionDraft.takeProfit);
-    if (!executionDraft.buyTime || positionPct == null || positionPct <= 0 || positionPct > 100
-      || stopLoss == null || stopLoss <= 0 || takeProfit == null || takeProfit <= 0
-      || !executionDraft.finalReason.trim()) {
-      setError('请完整填写买入时间、买入仓位、最终买入原因以及自定止盈止损线。');
+    const fieldErrors: ExecutionPlanFieldErrors = {};
+    if (!executionDraft.buyTime) fieldErrors.buyTime = '请选择买入时间';
+    if (buyLots == null) fieldErrors.buyLots = '请输入买入数量';
+    else if (buyLots <= 0 || !Number.isInteger(buyLots)) fieldErrors.buyLots = '买入数量必须是大于 0 的整数手';
+    if (buyPrice == null) fieldErrors.buyPrice = '请输入并确认买入价格';
+    else if (buyPrice <= 0) fieldErrors.buyPrice = '买入价格必须大于 0';
+    if (stopLoss == null) fieldErrors.stopLoss = '请输入自定止损线';
+    else if (stopLoss <= 0) fieldErrors.stopLoss = '止损线必须大于 0';
+    if (takeProfit == null) fieldErrors.takeProfit = '请输入自定止盈线';
+    else if (takeProfit <= 0) fieldErrors.takeProfit = '止盈线必须大于 0';
+    if (!executionDraft.finalReason.trim()) fieldErrors.finalReason = '请填写最终买入原因';
+    if (Object.keys(fieldErrors).length) {
+      setExecutionFieldErrors(fieldErrors);
+      setExecutionError(`还有 ${Object.keys(fieldErrors).length} 项需要填写或确认。`);
+      setExecutionMessage(null);
+      setError(null);
+      window.requestAnimationFrame(() => {
+        executionSectionRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+      });
       return;
     }
+    const confirmedBuyLots = buyLots as number;
+    const confirmedBuyQuantity = confirmedBuyLots * 100;
+    const confirmedBuyPrice = buyPrice as number;
+    const confirmedStopLoss = stopLoss as number;
+    const confirmedTakeProfit = takeProfit as number;
     setPlanSaving(true);
     setError(null);
+    setExecutionError(null);
+    setExecutionMessage(null);
     try {
       const userExecution = {
         buyTime: executionDraft.buyTime,
-        positionPct,
+        buyLots: confirmedBuyLots,
+        buyQuantity: confirmedBuyQuantity,
+        buyPrice: confirmedBuyPrice,
         finalReason: executionDraft.finalReason.trim(),
-        takeProfit,
-        stopLoss,
+        takeProfit: confirmedTakeProfit,
+        stopLoss: confirmedStopLoss,
       };
       const result = await disciplineApi.createPlan({
         ...tradeDraft,
         action: 'buy',
-        entryPrice: tradeDraft.entryPrice || riskReport.technical.currentPrice,
-        requestedPositionPct: positionPct,
-        stopLoss,
-        targetPrice: takeProfit,
+        entryPrice: confirmedBuyPrice,
+        requestedPositionPct: null,
+        requestedQuantity: confirmedBuyQuantity,
+        lotSize: 100,
+        stopLoss: confirmedStopLoss,
+        targetPrice: confirmedTakeProfit,
         dataQualityLevel: riskReport.researchFusion.gatePassed ? tradeDraft.dataQualityLevel : 'poor',
-        invalidation: `用户止损线 ${stopLoss.toFixed(2)}；${tradeDraft.invalidation || '九维交易逻辑失效'}`,
+        invalidation: `用户止损线 ${confirmedStopLoss.toFixed(2)}；${tradeDraft.invalidation || '九维交易逻辑失效'}`,
         sourcePayload: {
           ...(tradeDraft.sourcePayload || {}),
           risk_request_id: reportRequestId,
@@ -647,9 +763,24 @@ const TradingDisciplinePage: React.FC = () => {
       setPlan(result.plan);
       setEvaluation(result.evaluation);
       await refreshPlans();
-      setMessage(result.plan.status === 'blocked' ? '九维决策表和用户执行输入已留痕，当前计划被纪律阻断。' : '九维决策表和用户执行输入已保存，等待最终确认。');
+      if (result.plan.status !== 'blocked' && reportRequestId != null) {
+        const markExecuted = (item: TradingRiskRequestRecord | null) => item?.id === reportRequestId
+          ? { ...item, status: 'executed' as const, progress: 100, progressMessage: `交易计划 #${result.plan.id} 已执行` }
+          : item;
+        const executedRecord = markExecuted(selectedRiskRequest) || markExecuted(activeRiskRequest);
+        setRiskRequests((current) => current.some((item) => item.id === reportRequestId)
+          ? current.map((item) => markExecuted(item) || item)
+          : executedRecord ? [executedRecord, ...current] : current);
+        setSelectedRiskRequest(markExecuted);
+        setActiveRiskRequest(markExecuted);
+      }
+      const resultMessage = result.plan.status === 'blocked' ? '九维决策表和用户执行输入已留痕，当前计划被纪律阻断。' : '九维决策表和用户执行输入已保存，等待最终确认。';
+      setExecutionMessage(resultMessage);
+      setMessage(resultMessage);
     } catch (err) {
-      setError(getParsedApiError(err).message || '交易计划生成失败');
+      const errorMessage = getParsedApiError(err).message || '交易计划生成失败';
+      setExecutionError(errorMessage);
+      setError(errorMessage);
     } finally {
       setPlanSaving(false);
     }
@@ -659,14 +790,19 @@ const TradingDisciplinePage: React.FC = () => {
     if (!plan) return;
     setPlanSaving(true);
     setError(null);
+    setExecutionError(null);
+    setExecutionMessage(null);
     try {
       const updated = await disciplineApi.updatePlan(plan.id, { status: 'armed' });
       setPlan(updated);
       setContext(await disciplineApi.getContext());
       await refreshPlans();
+      setExecutionMessage('交易计划已确认，规则、模板与输入来源已经固化。');
       setMessage('交易计划已确认，规则、模板与输入来源已经固化。');
     } catch (err) {
-      setError(getParsedApiError(err).message || '交易计划确认失败');
+      const errorMessage = getParsedApiError(err).message || '交易计划确认失败';
+      setExecutionError(errorMessage);
+      setError(errorMessage);
     } finally {
       setPlanSaving(false);
     }
@@ -687,7 +823,7 @@ const TradingDisciplinePage: React.FC = () => {
   };
 
   const renderReportSection = (section: TradingRiskReportSection) => {
-    if (!riskReport) return null;
+    if (!riskReport || section.key !== 'discipline') return null;
     const sectionScore = riskReport.scoring.sections.find((item) => item.key === section.key);
     const heading = (
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -699,75 +835,10 @@ const TradingDisciplinePage: React.FC = () => {
       </div>
     );
 
-    if (section.key === 'market_news') return (
-      <section key={section.key} className="space-y-4 border-t border-border/70 pt-5">
-        {heading}
-        <p className="text-sm leading-7 text-secondary-text">{riskReport.marketNews.summary}</p>
-        <div className="grid gap-5 lg:grid-cols-2">
-          <ReportList title="有效催化" items={riskReport.marketNews.catalysts} empty="未发现明确催化" />
-          <ReportList title="消息风险" items={riskReport.marketNews.risks} empty="未发现已确认的重大利空" danger />
-        </div>
-      </section>
-    );
-    if (section.key === 'technical') return (
-      <section key={section.key} className="space-y-4 border-t border-border/70 pt-5">
-        {heading}
-        <p className="text-sm leading-7 text-secondary-text">{riskReport.technical.summary}</p>
-        <div className="grid gap-4 lg:grid-cols-3">
-          <TextBlock title="均线结构" value={riskReport.technical.maAnalysis} />
-          <TextBlock title="量价结构" value={riskReport.technical.volumeAnalysis} />
-          <TextBlock title="形态结构" value={riskReport.technical.patternAnalysis} />
-        </div>
-      </section>
-    );
-    if (section.key === 'entry_timing') return (
-      <section key={section.key} className="space-y-4 border-t border-border/70 pt-5">
-        {heading}
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7">
-          <Metric label="品种" value={riskReport.instrumentType === 'etf' ? '场内 ETF' : 'A 股个股'} />
-          <Metric label="当前价" value={displayNumber(riskReport.technical.currentPrice)} />
-          <Metric label="入场区间" value={riskReport.tradePlan.entryLow && riskReport.tradePlan.entryHigh ? `${displayNumber(riskReport.tradePlan.entryLow)} - ${displayNumber(riskReport.tradePlan.entryHigh)}` : displayNumber(riskReport.tradePlan.entryPrice)} />
-          <Metric label="入场信号" value={riskReport.technical.entrySignal.label} />
-          <Metric label="交易时点" value={riskReport.technical.timing.label} />
-          <Metric label="时点动作" value={riskReport.technical.timing.action} />
-          <Metric label="持有周期" value={riskReport.tradePlan.holdingPeriod} />
-        </div>
-        <div className="border-l-2 border-warning/60 pl-3">
-          <p className="text-sm leading-6 text-secondary-text">{riskReport.technical.timing.rationale}</p>
-          <p className="mt-1 text-xs text-muted-text">下次检查：{riskReport.technical.timing.nextCheck}</p>
-        </div>
-        <ReportList title="信号依据" items={riskReport.technical.entrySignal.reasons} empty="暂无信号依据" />
-      </section>
-    );
-    if (section.key === 'position_risk') return (
-      <section key={section.key} className="space-y-4 border-t border-border/70 pt-5">
-        {heading}
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-          <Metric label="AI 建议仓位" value={`${displayNumber(riskReport.tradePlan.aiPositionPct)}%`} />
-          <Metric label="纪律允许仓位" value={`${displayNumber(riskReport.tradePlan.finalPositionPct)}%`} />
-          <Metric label="止损" value={displayNumber(riskReport.tradePlan.stopLoss)} />
-          <Metric label="止盈" value={displayNumber(riskReport.tradePlan.takeProfit)} />
-          <Metric label="盈亏比" value={riskReport.discipline.rewardRiskRatio == null ? '-' : `${displayNumber(riskReport.discipline.rewardRiskRatio)}:1`} />
-        </div>
-        <div className="grid gap-5 lg:grid-cols-2">
-          <ReportList title="加仓条件" items={riskReport.tradePlan.addConditions} empty="不允许加仓" />
-          <ReportList title="减仓 / 退出条件" items={riskReport.tradePlan.reduceConditions} empty="暂无退出条件" danger />
-        </div>
-      </section>
-    );
-    if (section.key === 'discipline') return (
-      <section key={section.key} className="space-y-4 border-t border-border/70 pt-5">
-        {heading}
-        <ResponsibilityChain rules={riskReport.discipline.rules} />
-      </section>
-    );
     return (
       <section key={section.key} className="space-y-4 border-t border-border/70 pt-5">
         {heading}
-        <div className="flex flex-wrap items-center gap-3">
-          <Badge variant={riskReport.emotion.requiresCooldown ? 'warning' : 'success'}>{riskReport.emotion.label}</Badge>
-          <p className="text-sm leading-7 text-secondary-text">{riskReport.emotion.impact}</p>
-        </div>
+        <ResponsibilityChain rules={riskReport.discipline.rules} />
       </section>
     );
   };
@@ -863,7 +934,7 @@ const TradingDisciplinePage: React.FC = () => {
                         {REQUEST_STATUS_META[activeRiskRequest?.status || 'pending']?.label || '处理中'}
                       </Badge>
                     </div>
-                    <p className="mt-1 text-xs text-muted-text">请求 #{activeRiskRequest?.id || '-'} · 完成、失败或中断都会保留记录</p>
+                    <p className="mt-1 font-mono text-xs text-muted-text">请求 {activeRiskRequest?.recordId || '-'} · 完成、失败或中断都会保留记录</p>
                   </div>
                 </div>
                 <Button
@@ -899,7 +970,7 @@ const TradingDisciplinePage: React.FC = () => {
                 className="scroll-mt-4 flex flex-wrap items-center justify-between gap-3 border-y border-border/70 py-3 outline-none"
                 aria-label="报告导出与通知"
               >
-                <p className="text-xs text-muted-text">请求 #{reportRequestId || '-'} · 文档保留完整审计信息，飞书使用精简通知模板</p>
+                <p className="text-xs text-muted-text">请求 {reportRecordId || '-'} · 文档保留完整审计信息，飞书使用精简通知模板</p>
                 <div className="flex flex-wrap items-center gap-2">
                   <Button variant="secondary" size="sm" isLoading={reportAction === 'markdown'} disabled={!reportRequestId || reportAction !== null} onClick={() => void downloadRiskMarkdown()}>
                     <Download className="h-4 w-4" />导出文档
@@ -920,6 +991,7 @@ const TradingDisciplinePage: React.FC = () => {
                       <Badge variant={RISK_VERDICT_META[riskReport.decision.verdict].badge} size="md">
                         {RISK_VERDICT_META[riskReport.decision.verdict].label}
                       </Badge>
+                      <Badge variant="default">{riskReport.instrumentType === 'etf' ? '场内 ETF' : 'A 股个股'}</Badge>
                       <span className="text-xs text-muted-text">{riskReport.reportTitle} · 模板 v{riskReport.template.version}</span>
                     </div>
                     <h2 className="mt-3 text-lg font-semibold text-foreground">{riskReport.stockName} <span className="font-mono text-sm text-secondary-text">{riskReport.stockCode}</span></h2>
@@ -930,14 +1002,13 @@ const TradingDisciplinePage: React.FC = () => {
                     <span className="text-[11px] text-muted-text">综合评分</span>
                   </div>
                 </div>
-                <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-8">
-                  <Metric icon={Gauge} label="评分结论" value={riskReport.scoring.label} />
+                <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7">
                   <Metric icon={Activity} label="模型动作" value={riskReport.decision.operationAdvice} />
                   <Metric icon={BrainCircuit} label="研究融合" value={`${displayNumber(riskReport.researchFusion.score, 1)} 分`} />
                   <Metric icon={Gauge} label="证据覆盖" value={`${displayNumber(riskReport.researchFusion.coverage, 1)}%`} />
-                  <Metric icon={Target} label="入场信号" value={riskReport.technical.entrySignal.label} />
+                  <Metric icon={Target} label="当前价格" value={displayNumber(riskReport.technical.currentPrice)} />
+                  <Metric icon={Activity} label="交易时点" value={riskReport.technical.timing.label} />
                   <Metric icon={ShieldCheck} label="纪律裁决" value={VERDICT_META[riskReport.discipline.verdict].label} />
-                  <Metric icon={Newspaper} label="消息情绪" value={riskReport.marketNews.sentiment} />
                   <Metric icon={ShieldAlert} label="最终仓位" value={`${displayNumber(riskReport.tradePlan.finalPositionPct)}%`} />
                 </div>
               </section>
@@ -968,26 +1039,47 @@ const TradingDisciplinePage: React.FC = () => {
                 <p className="text-xs text-muted-text">
                   Agent 结构化维度 {riskReport.researchFusion.modelDimensionCount}/{riskReport.researchFusion.enabledDimensionCount} · 融合置信度 {riskReport.researchFusion.confidence.toFixed(1)}% · 来源 {riskReport.researchFusion.sourceStatus === 'model' ? '完整模型矩阵' : riskReport.researchFusion.sourceStatus === 'mixed' ? '模型与兼容数据混合' : '兼容报告回退'}
                 </p>
+                {riskReport.researchFusion.mandatoryEnrichment?.attempted ? (
+                  <p className="border-l-2 border-primary/60 pl-3 text-xs leading-5 text-secondary-text">
+                    AI 联网补充已触发：补回 {riskReport.researchFusion.mandatoryEnrichment.resolvedCount ?? 0} 项，仍有 {riskReport.researchFusion.mandatoryEnrichment.remainingCount ?? 0} 项未核验
+                    {riskReport.researchFusion.mandatoryEnrichment.error ? ` · ${riskReport.researchFusion.mandatoryEnrichment.error}` : ''}
+                  </p>
+                ) : null}
                 {!riskReport.researchFusion.gatePassed && riskReport.researchFusion.gateReasons.length ? (
                   <ReportList title="研究闸门未通过原因" items={riskReport.researchFusion.gateReasons} empty="" danger />
                 ) : null}
 
                 <div className="overflow-x-auto border-y border-border/70">
-                  <table className="w-full min-w-[1540px] border-collapse text-left text-xs">
+                  <table className="w-full min-w-[980px] border-collapse text-left text-xs">
                     <thead className="bg-surface/45 text-muted-text">
                       <tr>
-                        <th className="w-44 px-3 py-3 font-semibold">九维决策</th>
-                        <th className="w-64 px-3 py-3 font-semibold">必答问题</th>
-                        <th className="w-72 px-3 py-3 font-semibold">答案与数值</th>
-                        <th className="w-56 px-3 py-3 font-semibold">判断标准</th>
+                        <th className="w-48 px-3 py-3 font-semibold">九维决策</th>
+                        <th className="w-72 px-3 py-3 font-semibold">关键问题</th>
+                        <th className="px-3 py-3 font-semibold">结论与依据</th>
                         <th className="w-24 px-3 py-3 font-semibold">状态</th>
-                        <th className="w-72 px-3 py-3 font-semibold">推导逻辑</th>
-                        <th className="w-72 px-3 py-3 font-semibold">证据与来源</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-border/60">
-                      {riskReport.researchFusion.dimensions.flatMap((dimension) => {
-                        const checks = dimension.checks?.length ? dimension.checks : [{
+                      {orderedResearchDimensions.flatMap((dimension) => {
+                        const suppliedChecks = dimension.checks || [];
+                        const hasEvidence = dimension.dataStatus !== 'missing';
+                        if (COLLAPSE_WITHOUT_EVIDENCE.has(dimension.key) && !hasEvidence) {
+                          return [(
+                            <tr key={`${dimension.key}-collapsed`} className="align-top">
+                              <td className="border-r border-border/60 px-3 py-3">
+                                <p className="font-semibold text-foreground">{dimension.title}</p>
+                                <div className="mt-2 flex flex-wrap items-center gap-2">
+                                  <Badge variant={RESEARCH_DIRECTION_META[dimension.direction].badge}>{RESEARCH_DIRECTION_META[dimension.direction].label}</Badge>
+                                  <span className="font-mono text-foreground">{dimension.effectiveScore.toFixed(1)} 分</span>
+                                </div>
+                              </td>
+                              <td colSpan={3} className="px-3 py-4 text-secondary-text">
+                                暂无可验证数据，本次不展开子问题。该维度按中性处理，不参与买入依据。
+                              </td>
+                            </tr>
+                          )];
+                        }
+                        const checks = suppliedChecks.length ? suppliedChecks : [{
                           key: 'legacy-report',
                           question: '历史报告未包含九维必答问题合同',
                           critical: true,
@@ -1000,11 +1092,17 @@ const TradingDisciplinePage: React.FC = () => {
                           sources: dimension.sources,
                           unavailableReason: '历史请求生成于问题合同启用之前。',
                         }];
-                        return checks.map((check, index) => (
-                          <tr key={`${dimension.key}-${check.key}`} className="align-top">
+                        return checks.map((check, index) => {
+                          const requiredGap = check.status === 'unknown' && REQUIRED_GAP_ANSWERS[dimension.key];
+                          const displayedAnswer = requiredGap
+                            ? REQUIRED_GAP_ANSWERS[dimension.key][check.key] || `本次未获得足以核验“${check.question}”的可验证数据，当前无法确认，按风险未排除处理。`
+                            : check.answer;
+                          return (
+                            <tr key={`${dimension.key}-${check.key}`} className="align-top">
                             {index === 0 ? (
                               <td rowSpan={checks.length} className="border-r border-border/60 px-3 py-3">
                                 <p className="font-semibold text-foreground">{dimension.title}</p>
+                                {MANDATORY_RESEARCH_DIMENSIONS.has(dimension.key) ? <p className="mt-1 text-[11px] font-semibold text-danger">强制必填</p> : null}
                                 <div className="mt-2 flex flex-wrap items-center gap-2">
                                   <Badge variant={RESEARCH_DIRECTION_META[dimension.direction].badge}>{RESEARCH_DIRECTION_META[dimension.direction].label}</Badge>
                                   <span className="font-mono text-foreground">{dimension.effectiveScore.toFixed(1)} 分</span>
@@ -1019,41 +1117,26 @@ const TradingDisciplinePage: React.FC = () => {
                               {check.critical ? <span className="ml-1 text-danger">*</span> : null}
                             </td>
                             <td className="px-3 py-3 leading-5 text-secondary-text">
-                              <p>{check.answer}</p>
-                              {check.value ? <p className="mt-1 font-mono text-foreground">{check.value}</p> : null}
-                              {check.unavailableReason ? <p className="mt-1 text-danger">{check.unavailableReason}</p> : null}
+                              <p className="font-medium text-foreground">{displayedAnswer}</p>
+                              {check.value ? <p className="mt-1 font-mono text-foreground">数值：{check.value}</p> : null}
+                              {check.logic && check.logic !== displayedAnswer ? <p className="mt-1">逻辑：{check.logic}</p> : null}
+                              {check.evidence.some((item) => item !== displayedAnswer) ? <p className="mt-1">证据：{check.evidence.filter((item) => item !== displayedAnswer).slice(0, 3).join('；')}</p> : null}
+                              {check.sources.length ? <p className="mt-1 text-muted-text">来源：{check.sources.slice(0, 3).join('；')}</p> : null}
+                              {check.benchmark ? <p className="mt-1 text-muted-text">标准：{check.benchmark}</p> : null}
+                              {check.unavailableReason && !requiredGap ? <p className="mt-1 text-danger">{check.unavailableReason}</p> : null}
                             </td>
-                            <td className="px-3 py-3 leading-5 text-secondary-text">{check.benchmark || '-'}</td>
                             <td className="px-3 py-3">
                               <Badge variant={check.status === 'supported' ? 'success' : check.status === 'risk' ? 'danger' : check.status === 'partial' ? 'warning' : 'default'}>
-                                {check.status === 'supported' ? '已核验' : check.status === 'risk' ? '风险' : check.status === 'partial' ? '部分' : '未核验'}
+                                {check.status === 'supported' ? '已核验' : check.status === 'risk' ? '风险' : check.status === 'partial' ? '部分' : requiredGap ? '证据不足' : '未核验'}
                               </Badge>
                             </td>
-                            <td className="px-3 py-3 leading-5 text-secondary-text">{check.logic}</td>
-                            <td className="px-3 py-3 leading-5 text-secondary-text">
-                              {check.evidence.length ? <p>{check.evidence.slice(0, 3).join('；')}</p> : <p className="text-muted-text">无可核验证据</p>}
-                              {check.sources.length ? <p className="mt-1 text-muted-text">来源：{check.sources.slice(0, 3).join('；')}</p> : null}
-                            </td>
                           </tr>
-                        ));
+                          );
+                        });
                       })}
                     </tbody>
                   </table>
                 </div>
-
-                <div className="grid gap-5 lg:grid-cols-2">
-                  <ReportList title="多方论据" items={riskReport.researchFusion.bullArguments} empty="没有足够数据支持多方论据" />
-                  <ReportList title="空方论据" items={riskReport.researchFusion.bearArguments} empty="没有足够数据支持空方论据" danger />
-                </div>
-
-                {riskReport.researchFusion.advisoryVetoes.length ? (
-                  <ReportList
-                    title="研究维度否决"
-                    items={riskReport.researchFusion.advisoryVetoes.map((item) => `[${item.title}] ${item.reason}`)}
-                    empty="未触发研究维度否决"
-                    danger
-                  />
-                ) : null}
 
                 {riskReport.researchFusion.conflicts.length || riskReport.researchFusion.conflictResolution ? (
                   <div className="space-y-2 border-l-2 border-warning/60 pl-3">
@@ -1079,7 +1162,7 @@ const TradingDisciplinePage: React.FC = () => {
                         {riskReport.researchFusion.riskCrossValidation.map((item) => (
                           <tr key={item.risk} className="align-top">
                             <td className="px-3 py-3 font-medium text-foreground">{item.risk}</td>
-                            <td className="px-3 py-3 text-secondary-text">{item.identifiedBy.map((key) => riskReport.researchFusion.dimensions.find((dimension) => dimension.key === key)?.title || key).join('、') || '-'}</td>
+                            <td className="px-3 py-3 text-secondary-text">{item.identifiedBy.map((key) => orderedResearchDimensions.find((dimension) => dimension.key === key)?.title || key).join('、') || '-'}</td>
                             <td className="px-3 py-3"><Badge variant={item.status === 'confirmed' ? 'danger' : item.status === 'high_probability' ? 'warning' : 'default'}>{RISK_STATUS_LABELS[item.status]}</Badge></td>
                             <td className="px-3 py-3 text-secondary-text">{item.impact || '-'}</td>
                             <td className="px-3 py-3 text-secondary-text">{item.mitigation || '-'}</td>
@@ -1121,33 +1204,9 @@ const TradingDisciplinePage: React.FC = () => {
                   </div>
                 ) : null}
 
-                {riskReport.researchFusion.dataSources.length ? (
-                  <div className="overflow-x-auto border-y border-border/70">
-                    <table className="w-full min-w-[720px] border-collapse text-left text-xs">
-                      <thead className="bg-surface/45 text-muted-text">
-                        <tr>
-                          <th className="px-3 py-3 font-semibold">数据点</th>
-                          <th className="px-3 py-3 font-semibold">值</th>
-                          <th className="px-3 py-3 font-semibold">来源</th>
-                          <th className="px-3 py-3 font-semibold">日期</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-border/60">
-                        {riskReport.researchFusion.dataSources.map((item, index) => (
-                          <tr key={`${item.dataPoint}-${item.source}-${item.date}-${index}`}>
-                            <td className="px-3 py-3 font-medium text-foreground">{item.dataPoint || '-'}</td>
-                            <td className="px-3 py-3 text-secondary-text">{item.value || '-'}</td>
-                            <td className="px-3 py-3 text-secondary-text">{item.source || '-'}</td>
-                            <td className="whitespace-nowrap px-3 py-3 text-secondary-text">{item.date || '-'}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                ) : null}
               </section>
 
-              <section className="space-y-4 border-y border-border/70 py-5" aria-label="用户执行计划">
+              <section ref={executionSectionRef} className="space-y-4 border-y border-border/70 py-5" aria-label="用户执行计划">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <p className="text-xs font-semibold text-secondary-text">USER EXECUTION</p>
@@ -1157,49 +1216,75 @@ const TradingDisciplinePage: React.FC = () => {
                     {riskReport.researchFusion.gatePassed ? '九维证据完整' : '九维证据未完成'}
                   </Badge>
                 </div>
-                <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+                <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
                   <Input
                     label="买入时间"
                     type="datetime-local"
+                    required
+                    error={executionFieldErrors.buyTime}
                     value={executionDraft.buyTime}
-                    onChange={(event) => setExecutionDraft((current) => ({ ...current, buyTime: event.target.value }))}
+                    onChange={(event) => updateExecutionField('buyTime', event.target.value)}
                   />
                   <Input
-                    label="买入仓位 %"
+                    label="买入数量（手）"
+                    type="number"
+                    min="1"
+                    step="1"
+                    required
+                    error={executionFieldErrors.buyLots}
+                    hint={numberValue(executionDraft.buyLots) ? `1 手 = 100 股；共 ${(numberValue(executionDraft.buyLots) || 0) * 100} 股` : '1 手 = 100 股'}
+                    value={executionDraft.buyLots}
+                    onChange={(event) => updateExecutionField('buyLots', event.target.value)}
+                  />
+                  <Input
+                    label="买入价格"
                     type="number"
                     min="0.01"
-                    max="100"
                     step="0.01"
-                    value={executionDraft.positionPct}
-                    onChange={(event) => setExecutionDraft((current) => ({ ...current, positionPct: event.target.value }))}
+                    required
+                    error={executionFieldErrors.buyPrice}
+                    hint={relativeChangeHint(executionDraft.buyPrice, riskReport.technical.currentPrice, '当前价')}
+                    value={executionDraft.buyPrice}
+                    onChange={(event) => updateExecutionField('buyPrice', event.target.value)}
                   />
                   <Input
                     label="用户止损线"
                     type="number"
                     min="0.01"
                     step="0.01"
-                    placeholder={displayNumber(riskReport.tradePlan.stopLoss)}
+                    required
+                    error={executionFieldErrors.stopLoss}
+                    hint={relativeChangeHint(executionDraft.stopLoss, executionDraft.buyPrice, '买入价')}
                     value={executionDraft.stopLoss}
-                    onChange={(event) => setExecutionDraft((current) => ({ ...current, stopLoss: event.target.value }))}
+                    onChange={(event) => updateExecutionField('stopLoss', event.target.value)}
                   />
                   <Input
                     label="用户止盈线"
                     type="number"
                     min="0.01"
                     step="0.01"
-                    placeholder={displayNumber(riskReport.tradePlan.takeProfit)}
+                    required
+                    error={executionFieldErrors.takeProfit}
+                    hint={relativeChangeHint(executionDraft.takeProfit, executionDraft.buyPrice, '买入价')}
                     value={executionDraft.takeProfit}
-                    onChange={(event) => setExecutionDraft((current) => ({ ...current, takeProfit: event.target.value }))}
+                    onChange={(event) => updateExecutionField('takeProfit', event.target.value)}
                   />
                 </div>
-                <label className="block text-sm font-medium text-foreground">
-                  最终买入原因
+                <div>
+                  <label htmlFor="execution-final-reason" className="block text-sm font-medium text-foreground">最终买入原因</label>
                   <textarea
-                    className="input-surface input-focus-glow mt-2 min-h-28 w-full resize-y rounded-lg border bg-transparent px-4 py-3 text-sm leading-6 text-foreground focus:outline-none"
+                    id="execution-final-reason"
+                    required
+                    aria-invalid={Boolean(executionFieldErrors.finalReason) || undefined}
+                    aria-describedby={executionFieldErrors.finalReason ? 'execution-final-reason-error' : undefined}
+                    className={`input-surface input-focus-glow mt-2 min-h-28 w-full resize-y rounded-lg border bg-transparent px-4 py-3 text-sm leading-6 text-foreground focus:outline-none ${executionFieldErrors.finalReason ? 'border-danger/40' : ''}`}
                     value={executionDraft.finalReason}
-                    onChange={(event) => setExecutionDraft((current) => ({ ...current, finalReason: event.target.value }))}
+                    onChange={(event) => updateExecutionField('finalReason', event.target.value)}
                   />
-                </label>
+                  {executionFieldErrors.finalReason ? <p id="execution-final-reason-error" role="alert" className="mt-2 text-xs text-danger">{executionFieldErrors.finalReason}</p> : null}
+                </div>
+                {executionError ? <InlineAlert variant="danger" title="执行计划尚未提交" message={executionError} /> : null}
+                {executionMessage ? <InlineAlert variant="success" message={executionMessage} /> : null}
                 <div className="flex flex-wrap items-center gap-2">
                   <Button size="sm" isLoading={planSaving} onClick={() => void createPlan()}>
                     <FileCheck2 className="h-4 w-4" />
@@ -1211,30 +1296,6 @@ const TradingDisciplinePage: React.FC = () => {
                       确认交易计划
                     </Button>
                   ) : null}
-                </div>
-              </section>
-
-              <section className="space-y-3" aria-label="报告评分明细">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h2 className="text-base font-semibold text-foreground">双层评分与最终闸门</h2>
-                    <p className="mt-1 text-xs text-muted-text">研究融合 {riskReport.scoring.researchScore.toFixed(1)} · 交易风控 {riskReport.scoring.gateScore.toFixed(1)} · 最终取更谨慎值</p>
-                  </div>
-                  <span className="text-xs text-muted-text">买入线 {riskReport.scoring.buyScoreThreshold} · 观察线 {riskReport.scoring.watchScoreThreshold}</span>
-                </div>
-                <div className="grid gap-x-6 gap-y-3 md:grid-cols-2 xl:grid-cols-3">
-                  {riskReport.scoring.sections.map((item) => (
-                    <div key={item.key}>
-                      <div className="flex items-center justify-between gap-2 text-xs">
-                        <span className="font-medium text-secondary-text">{item.title} · 权重 {item.weight}%</span>
-                        <strong className="text-foreground">{item.score.toFixed(1)}</strong>
-                      </div>
-                      <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-muted/50">
-                        <div className={`h-full rounded-full ${item.score >= 75 ? 'bg-success' : item.score >= 55 ? 'bg-warning' : 'bg-danger'}`} style={{ width: `${item.score}%` }} />
-                      </div>
-                      <p className="mt-1 text-[11px] text-muted-text">{item.reason}</p>
-                    </div>
-                  ))}
                 </div>
               </section>
 
@@ -1270,7 +1331,7 @@ const TradingDisciplinePage: React.FC = () => {
           </div>
 
           <div className="overflow-x-auto rounded-lg border border-border/70">
-            <table className="w-full min-w-[980px] border-collapse text-sm">
+            <table className="w-full min-w-[1080px] border-collapse text-sm">
               <thead className="bg-surface/55 text-left text-xs text-secondary-text">
                 <tr>
                   <th className="px-3 py-3 font-semibold">请求 / 标的</th>
@@ -1279,6 +1340,7 @@ const TradingDisciplinePage: React.FC = () => {
                   <th className="px-3 py-3 font-semibold">决策</th>
                   <th className="px-3 py-3 font-semibold">评分 / 覆盖</th>
                   <th className="px-3 py-3 font-semibold">信息来源</th>
+                  <th className="px-3 py-3 font-semibold">耗时</th>
                   <th className="px-3 py-3 font-semibold">创建时间</th>
                   <th className="px-3 py-3 font-semibold" aria-label="操作" />
                 </tr>
@@ -1289,8 +1351,8 @@ const TradingDisciplinePage: React.FC = () => {
                   return (
                     <tr key={item.id} className="border-t border-border/60 align-top">
                       <td className="px-3 py-3">
-                        <p className="font-semibold text-foreground">#{item.id} · {item.stockName || item.stockCode}</p>
-                        <p className="mt-1 font-mono text-xs text-muted-text">{item.stockCode} · {item.taskId.slice(0, 10)}</p>
+                        <p className="font-mono text-xs font-semibold text-foreground">{item.recordId}</p>
+                        <p className="mt-1 text-xs text-muted-text">{item.stockName || item.stockCode} · {item.stockCode}</p>
                       </td>
                       <td className="px-3 py-3"><Badge variant={statusMeta.badge}>{statusMeta.label}</Badge></td>
                       <td className="px-3 py-3">
@@ -1306,12 +1368,13 @@ const TradingDisciplinePage: React.FC = () => {
                         <p>{formatSourceStatus(item.sourceStatus)}</p>
                         <p className="mt-1">{item.modelUsed || '-'}</p>
                       </td>
+                      <td className="whitespace-nowrap px-3 py-3 text-xs text-secondary-text">{displayDuration(requestDurationMs(item))}</td>
                       <td className="whitespace-nowrap px-3 py-3 text-xs text-muted-text">{new Date(item.createdAt).toLocaleString('zh-CN')}</td>
                       <td className="px-3 py-3 text-right"><Button variant="ghost" size="sm" onClick={() => void showRiskRequestDetail(item.id)}>查看</Button></td>
                     </tr>
                   );
                 })}
-                {!riskRequests.length ? <tr><td colSpan={8} className="px-3 py-10 text-center text-sm text-muted-text">暂无风控请求记录</td></tr> : null}
+                {!riskRequests.length ? <tr><td colSpan={9} className="px-3 py-10 text-center text-sm text-muted-text">暂无风控请求记录</td></tr> : null}
               </tbody>
             </table>
           </div>
@@ -1330,7 +1393,7 @@ const TradingDisciplinePage: React.FC = () => {
             <section className="space-y-4 border-t border-border/70 pt-5" aria-label="风控请求详情">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
-                  <p className="text-xs font-semibold text-secondary-text">请求 #{selectedRiskRequest.id}</p>
+                  <p className="font-mono text-xs font-semibold text-secondary-text">请求 {selectedRiskRequest.recordId}</p>
                   <h2 className="mt-1 text-base font-semibold text-foreground">{selectedRiskRequest.stockName || selectedRiskRequest.stockCode} · 决策来源详情</h2>
                 </div>
                 {selectedRiskRequest.result ? <Button size="sm" onClick={loadRiskRequestReport}>打开完整报告与导出</Button> : null}
@@ -1518,7 +1581,7 @@ const TradingDisciplinePage: React.FC = () => {
           <div className="overflow-x-auto rounded-lg border border-border/70">
             <table className="w-full min-w-[820px] border-collapse text-sm">
               <thead className="bg-surface/55 text-left text-xs text-secondary-text">
-                <tr><th className="px-3 py-3 font-semibold">标的</th><th className="px-3 py-3 font-semibold">来源</th><th className="px-3 py-3 font-semibold">动作</th><th className="px-3 py-3 font-semibold">裁决</th><th className="px-3 py-3 font-semibold">状态</th><th className="px-3 py-3 font-semibold">允许仓位</th><th className="px-3 py-3 font-semibold">创建时间</th><th className="px-3 py-3 font-semibold" aria-label="操作" /></tr>
+                <tr><th className="px-3 py-3 font-semibold">标的</th><th className="px-3 py-3 font-semibold">来源</th><th className="px-3 py-3 font-semibold">动作</th><th className="px-3 py-3 font-semibold">裁决</th><th className="px-3 py-3 font-semibold">状态</th><th className="px-3 py-3 font-semibold">允许数量 / 仓位</th><th className="px-3 py-3 font-semibold">创建时间</th><th className="px-3 py-3 font-semibold" aria-label="操作" /></tr>
               </thead>
               <tbody>
                 {plans.map((item) => (
@@ -1528,7 +1591,10 @@ const TradingDisciplinePage: React.FC = () => {
                     <td className="px-3 py-3 text-secondary-text">{item.action}</td>
                     <td className="px-3 py-3"><Badge variant={VERDICT_META[item.verdict].badge}>{VERDICT_META[item.verdict].label}</Badge></td>
                     <td className="px-3 py-3 text-secondary-text">{STATUS_LABELS[item.status] || item.status}</td>
-                    <td className="px-3 py-3 text-secondary-text">{displayNumber(item.allowedPositionPct)}%</td>
+                    <td className="px-3 py-3 text-secondary-text">
+                      <p>{item.plannedQuantity == null ? '-' : `${item.plannedQuantity / 100} 手 · ${item.plannedQuantity} 股`}</p>
+                      <p className="mt-1 text-xs text-muted-text">{displayNumber(item.allowedPositionPct)}%</p>
+                    </td>
                     <td className="px-3 py-3 text-xs text-muted-text">{item.createdAt ? new Date(item.createdAt).toLocaleString('zh-CN') : '-'}</td>
                     <td className="px-3 py-3 text-right"><Button variant="ghost" size="sm" onClick={() => loadPlan(item)}>载入</Button></td>
                   </tr>
@@ -1591,6 +1657,34 @@ const DecisionSourcePanel: React.FC<{
 
       {sources.diagnosticReason ? <p className="border-l-2 border-warning/60 pl-3 text-sm leading-6 text-secondary-text">{sources.diagnosticReason}</p> : null}
 
+      {sources.performance?.stages?.length ? (
+        <section className="space-y-3 border-t border-border/60 pt-3" aria-label="风控执行耗时">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-semibold text-foreground">执行耗时</p>
+            <p className="text-xs text-muted-text">
+              总计 {displayDuration(sources.performance.totalMs)}
+              {sources.performance.primaryLlmMs == null ? '' : ` · 首轮 LLM ${displayDuration(sources.performance.primaryLlmMs)}`}
+            </p>
+          </div>
+          <div className="space-y-2">
+            {sources.performance.stages.map((stage) => {
+              const width = sources.performance?.totalMs
+                ? Math.max(2, Math.min(100, stage.durationMs / sources.performance.totalMs * 100))
+                : 0;
+              return (
+                <div key={stage.key} className="grid grid-cols-[minmax(120px,180px)_minmax(120px,1fr)_70px] items-center gap-3 text-xs">
+                  <span className="truncate text-secondary-text" title={stage.label}>{stage.label}</span>
+                  <div className="h-1.5 overflow-hidden rounded-full bg-muted/50">
+                    <div className={`h-full rounded-full ${stage.status === 'degraded' ? 'bg-warning' : stage.status === 'skipped' ? 'bg-muted-text' : 'bg-primary'}`} style={{ width: `${width}%` }} />
+                  </div>
+                  <span className="text-right font-mono text-foreground">{displayDuration(stage.durationMs)}</span>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ) : null}
+
       {diagnostics.length ? (
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           {diagnostics.map(([key, item]) => (
@@ -1611,7 +1705,7 @@ const DecisionSourcePanel: React.FC<{
             <thead className="text-muted-text"><tr><th className="px-2 py-2 font-semibold">数据点</th><th className="px-2 py-2 font-semibold">值</th><th className="px-2 py-2 font-semibold">来源</th><th className="px-2 py-2 font-semibold">日期</th></tr></thead>
             <tbody className="divide-y divide-border/50">
               {visibleDataSources.map((item, index) => (
-                <tr key={`${item.dataPoint}-${item.source}-${index}`}><td className="px-2 py-2 text-foreground">{item.dataPoint || '-'}</td><td className="px-2 py-2 text-secondary-text">{item.value || '-'}</td><td className="px-2 py-2 text-secondary-text">{item.source || '-'}</td><td className="px-2 py-2 text-secondary-text">{item.date || '-'}</td></tr>
+                <tr key={`${item.dataPoint}-${item.source}-${index}`}><td className="px-2 py-2 text-foreground">{item.dataPoint || '-'}</td><td className="px-2 py-2 text-secondary-text">{item.value || '-'}</td><td className="px-2 py-2 text-secondary-text">{item.url ? <a className="inline-flex items-center gap-1 text-primary hover:underline" href={item.url} target="_blank" rel="noreferrer">{item.source || '查看来源'}<ExternalLink className="h-3.5 w-3.5" /></a> : item.source || '-'}</td><td className="px-2 py-2 text-secondary-text">{item.date || '-'}</td></tr>
               ))}
             </tbody>
           </table>
@@ -1638,13 +1732,6 @@ const Metric: React.FC<{ label: string; value: string; icon?: React.ComponentTyp
   <div className="min-w-0 border-l-2 border-border/80 pl-3">
     <div className="flex items-center gap-1.5 text-[11px] text-muted-text">{Icon ? <Icon className="h-3.5 w-3.5" /> : null}{label}</div>
     <p className="mt-1 break-words text-sm font-semibold text-foreground">{value}</p>
-  </div>
-);
-
-const TextBlock: React.FC<{ title: string; value?: string | null }> = ({ title, value }) => (
-  <div className="border-l-2 border-border/80 pl-3">
-    <p className="text-xs font-semibold text-foreground">{title}</p>
-    <p className="mt-2 text-sm leading-6 text-secondary-text">{value || '暂无有效数据'}</p>
   </div>
 );
 

@@ -1714,6 +1714,33 @@ class TestAnalyzeWithAgentStockName(unittest.TestCase):
             saved_kwargs = pipeline.db.save_news_intel.call_args.kwargs
             self.assertEqual(saved_kwargs["name"], "科创芯片ETF")
 
+            pipeline.search_service.search_stock_news.reset_mock()
+            pipeline.search_service.search_comprehensive_intel.reset_mock()
+            pipeline.search_service.search_comprehensive_intel.return_value = {
+                "latest_news": news_response,
+                "earnings": news_response,
+                "industry": news_response,
+            }
+            pipeline.search_service.format_intel_report.return_value = "联网多维情报"
+            risk_result = pipeline._analyze_with_agent(
+                code="588200",
+                report_type=ReportType.SIMPLE,
+                query_id="q-risk-intel",
+                stock_name="股票588200",
+                realtime_quote=None,
+                chip_data=None,
+                portfolio_context={"risk_report_template": {"name": "risk"}},
+            )
+
+            self.assertIsNotNone(risk_result)
+            pipeline.search_service.search_comprehensive_intel.assert_called_once_with(
+                stock_code="588200",
+                stock_name="股票588200",
+                max_searches=7,
+            )
+            self.assertEqual(len(risk_result.intelligence_evidence), 3)
+            pipeline.search_service.search_stock_news.assert_not_called()
+
     def test_analyze_with_agent_keeps_dashboard_top_level_fields_after_stability(self):
         """Decision stability downgrade in agent flow should sync dashboard and top-level decision fields."""
         with patch('peakzig.core.core.pipeline.get_config') as mock_config, \

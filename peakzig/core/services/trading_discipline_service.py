@@ -241,7 +241,9 @@ class TradingDisciplineService:
                 risk_amount = profile.account_equity * profile.risk_per_trade_pct / 100.0
                 lot_size = max(1, int(candidate.lot_size))
                 raw_quantity = math.floor(risk_amount / unit_risk / lot_size) * lot_size
-                planned_quantity = max(0, int(raw_quantity))
+                risk_limited_quantity = max(0, int(raw_quantity))
+                requested_quantity = candidate.requested_quantity
+                planned_quantity = min(risk_limited_quantity, requested_quantity) if requested_quantity is not None else risk_limited_quantity
                 risk_position_pct = planned_quantity * entry_price / profile.account_equity * 100.0
                 if planned_quantity <= 0:
                     sizing_status = "block"
@@ -249,7 +251,8 @@ class TradingDisciplineService:
                     sizing_reason = "quantity_below_lot_size"
                 else:
                     sizing_status = "pass"
-                    sizing_summary = f"1R 为 {risk_amount:.2f}，风险仓位上限 {risk_position_pct:.2f}%。"
+                    request_text = f"申请 {requested_quantity} 股，" if requested_quantity is not None else ""
+                    sizing_summary = f"{request_text}1R 为 {risk_amount:.2f}，允许 {planned_quantity} 股（{risk_position_pct:.2f}%）。"
         rules.append(self._rule(
             "position-sizing", "风险预算", "风险责任", "仓位计算", sizing_status, sizing_summary,
             reason_code=sizing_reason,
@@ -343,6 +346,7 @@ class TradingDisciplineService:
             "source_payload": candidate.source_payload,
             "emotion_state": candidate.emotion_state,
             "emotion_note": candidate.emotion_note,
+            "requested_quantity": candidate.requested_quantity,
         }
         row = self.repo.create_plan({
             "plan_uid": str(uuid.uuid4()),
@@ -664,6 +668,7 @@ class TradingDisciplineService:
             invalidation=row.invalidation,
             holding_period=row.holding_period,
             requested_position_pct=row.requested_position_pct,
+            requested_quantity=metadata.get("requested_quantity"),
             lot_size=row.lot_size,
             data_quality_level="medium",
             confidence=1.0,

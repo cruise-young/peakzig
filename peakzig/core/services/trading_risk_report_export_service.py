@@ -36,6 +36,12 @@ DEFAULT_NOTIFICATION_FIELDS: list[dict[str, Any]] = [
     {"key": "data_sources", "title": "关键来源", "enabled": False},
 ]
 
+_DIMENSION_ORDER = (
+    "technical", "fundamental", "money_flow", "sentiment", "valuation",
+    "moat", "business_model", "industry", "supply_chain",
+)
+_COLLAPSE_WITHOUT_EVIDENCE = {"valuation", "moat", "business_model", "industry", "supply_chain"}
+
 
 class TradingRiskReportExportService:
     @staticmethod
@@ -91,9 +97,6 @@ class TradingRiskReportExportService:
         decision = cls._mapping(payload.get("decision"))
         scoring = cls._mapping(payload.get("scoring"))
         plan = cls._mapping(payload.get("trade_plan"))
-        technical = cls._mapping(payload.get("technical"))
-        timing = cls._mapping(technical.get("timing"))
-        news = cls._mapping(payload.get("market_news"))
         research = cls._mapping(payload.get("research_fusion"))
         discipline = cls._mapping(payload.get("discipline"))
         sources = cls._mapping(payload.get("decision_sources"))
@@ -120,10 +123,6 @@ class TradingRiskReportExportService:
             f"| 未核验问题 | {cls._text(research.get('unknown_question_count'), '0')} |",
             f"| 研究闸门 | {'通过' if research.get('gate_passed') else '未通过'} |",
             "",
-            cls._bullet_block("决策依据", decision.get("reasons"), empty="暂无明确依据"),
-            "",
-            cls._bullet_block("风险标记", decision.get("risk_flags"), empty="未发现已确认风险"),
-            "",
             "## 交易计划",
             "",
             "| 字段 | 结果 |",
@@ -140,36 +139,27 @@ class TradingRiskReportExportService:
             "",
             cls._bullet_block("减仓 / 退出条件", plan.get("reduce_conditions"), empty="暂无退出条件"),
             "",
-            "## 消息面",
-            "",
-            cls._text(news.get("summary"), "暂无有效消息摘要"),
-            "",
-            f"- 消息情绪：{cls._text(news.get('sentiment'))}",
-            f"- 盈利展望：{cls._text(news.get('earnings_outlook'))}",
-            "",
-            cls._bullet_block("有效催化", news.get("catalysts"), empty="未发现明确催化"),
-            "",
-            cls._bullet_block("消息风险", news.get("risks"), empty="未发现已确认重大利空"),
-            "",
-            "## 技术结构",
-            "",
-            cls._text(technical.get("summary"), "技术数据不足"),
-            "",
-            f"- 当前价：{cls._number(technical.get('current_price'))}",
-            f"- 趋势：{cls._text(technical.get('trend'))}",
-            f"- 均线：{cls._text(technical.get('ma_analysis'))}",
-            f"- 量价：{cls._text(technical.get('volume_analysis'))}",
-            f"- 形态：{cls._text(technical.get('pattern_analysis'))}",
-            f"- 交易时点：{cls._text(timing.get('label'))} · {cls._text(timing.get('action'))}",
-            "",
             "## 多维研究矩阵",
             "",
-            "| 维度 | 必答问题 | 回答 / 数值 | 判断标准 | 状态 | 推导逻辑 | 证据与来源 |",
-            "| --- | --- | --- | --- | --- | --- | --- |",
+            "| 维度 | 关键问题 | 结论与依据 | 状态 |",
+            "| --- | --- | --- | --- |",
         ]
-        for item in cls._items(research.get("dimensions")):
+        dimensions = sorted(
+            cls._items(research.get("dimensions")),
+            key=lambda item: _DIMENSION_ORDER.index(str(cls._mapping(item).get("key")))
+            if str(cls._mapping(item).get("key")) in _DIMENSION_ORDER else len(_DIMENSION_ORDER),
+        )
+        for item in dimensions:
             dimension = cls._mapping(item)
             checks = cls._items(dimension.get("checks"))
+            dimension_key = cls._text(dimension.get("key"), "")
+            has_evidence = cls._text(dimension.get("data_status"), "") != "missing"
+            if dimension_key in _COLLAPSE_WITHOUT_EVIDENCE and not has_evidence:
+                lines.append(
+                    f"| {cls._cell(dimension.get('title'))} | - | "
+                    "暂无可验证数据，本次不展开子问题；该维度按中性处理，不参与买入依据。 | 未核验 |"
+                )
+                continue
             if not checks:
                 checks = [{
                     "question": "历史报告未包含必答问题合同",
@@ -183,27 +173,31 @@ class TradingRiskReportExportService:
                 check = cls._mapping(check_item)
                 answer = cls._cell(check.get("answer"))
                 value = cls._cell(check.get("value"))
-                answer_value = answer if value == "-" else f"{answer}<br>数值：{value}"
-                evidence = "；".join(cls._lines(check.get("evidence"), limit=3))
+                conclusion_parts = [answer]
+                if value != "-":
+                    conclusion_parts.append(f"数值：{value}")
+                logic = cls._cell(check.get("logic"))
+                if logic != "-" and logic != answer:
+                    conclusion_parts.append(f"逻辑：{logic}")
+                evidence = "；".join(item for item in cls._lines(check.get("evidence"), limit=3) if cls._cell(item) != answer)
+                if evidence:
+                    conclusion_parts.append(f"证据：{cls._cell(evidence)}")
                 sources_text = "；".join(cls._lines(check.get("sources"), limit=3))
-                evidence_source = cls._cell("；".join(item for item in (evidence, sources_text) if item))
+                if sources_text:
+                    conclusion_parts.append(f"来源：{cls._cell(sources_text)}")
+                benchmark = cls._cell(check.get("benchmark"))
+                if benchmark != "-":
+                    conclusion_parts.append(f"标准：{benchmark}")
                 lines.append(
-                    "| {title} | {question} | {answer} | {benchmark} | {status} | {logic} | {evidence} |".format(
+                    "| {title} | {question} | {conclusion} | {status} |".format(
                         title=cls._cell(dimension.get("title")),
                         question=cls._cell(check.get("question")),
-                        answer=answer_value,
-                        benchmark=cls._cell(check.get("benchmark")),
+                        conclusion="<br>".join(conclusion_parts),
                         status=cls._cell(check.get("status")),
-                        logic=cls._cell(check.get("logic")),
-                        evidence=evidence_source,
                     )
                 )
 
         lines.extend([
-            "",
-            cls._bullet_block("多方论据", research.get("bull_arguments"), empty="没有足够数据"),
-            "",
-            cls._bullet_block("空方论据", research.get("bear_arguments"), empty="没有足够数据"),
             "",
             "## 纪律责任链",
             "",
@@ -229,9 +223,12 @@ class TradingRiskReportExportService:
         ])
         for item in data_sources:
             source = cls._mapping(item)
+            source_name = cls._text(source.get('source'))
+            source_url = cls._text(source.get('url'))
+            source_cell = f"[{source_name}]({source_url})" if source_name and source_url else source_name
             lines.append(
                 f"| {cls._text(source.get('data_point'))} | {cls._text(source.get('value'))} | "
-                f"{cls._text(source.get('source'))} | {cls._text(source.get('date'))} |"
+                f"{source_cell} | {cls._text(source.get('date'))} |"
             )
         if not data_sources:
             lines.append("| - | - | 未记录结构化来源 | - |")
@@ -277,7 +274,11 @@ class TradingRiskReportExportService:
             "catalysts": "；".join(cls._lines(news.get("catalysts"), limit=3)) or "无明确催化",
             "coverage": cls._number(research.get("coverage"), suffix="%", digits=1),
             "data_sources": "；".join(
-                cls._text(cls._mapping(item).get("source"), "")
+                (
+                    f"[{cls._text(cls._mapping(item).get('source'), '')}]({cls._text(cls._mapping(item).get('url'), '')})"
+                    if cls._text(cls._mapping(item).get("source"), "") and cls._text(cls._mapping(item).get("url"), "")
+                    else cls._text(cls._mapping(item).get("source"), "")
+                )
                 for item in cls._items(research.get("data_sources"))[:4]
                 if cls._text(cls._mapping(item).get("source"), "")
             ) or cls._text(sources.get("model_used")),

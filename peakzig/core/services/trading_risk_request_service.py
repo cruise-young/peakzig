@@ -15,7 +15,7 @@ from peakzig.core.services.trading_risk_analysis_service import TradingRiskAnaly
 from peakzig.core.storage import TradingRiskRequestRecord, utc_naive_now
 
 
-TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted"})
+TERMINAL_STATUSES = frozenset({"completed", "executed", "failed", "cancelled", "interrupted"})
 
 
 class TradingRiskRequestNotFoundError(LookupError):
@@ -53,7 +53,9 @@ class TradingRiskRequestService:
             "holding_period": holding_period,
             "emotion_state": emotion_state,
         }
+        created_at = self.now_provider()
         row = self.repo.create_risk_request({
+            "record_id": self._next_record_id(stock_code, created_at),
             "task_id": task_id,
             "query_id": task_id,
             "trace_id": task_id,
@@ -65,6 +67,7 @@ class TradingRiskRequestService:
             "progress": 0,
             "progress_message": "风控请求已进入队列",
             "request_json": self._json_dump(request_payload),
+            "created_at": created_at,
         })
 
         try:
@@ -104,7 +107,9 @@ class TradingRiskRequestService:
             "holding_period": holding_period,
             "emotion_state": emotion_state,
         }
+        created_at = self.now_provider()
         row = self.repo.create_risk_request({
+            "record_id": self._next_record_id(stock_code, created_at),
             "task_id": task_id,
             "query_id": task_id,
             "trace_id": task_id,
@@ -116,6 +121,7 @@ class TradingRiskRequestService:
             "progress": 0,
             "progress_message": "同步风控请求已开始",
             "request_json": self._json_dump(request_payload),
+            "created_at": created_at,
         })
         return self._run_request(row.id, task_id, request_payload)
 
@@ -228,6 +234,19 @@ class TradingRiskRequestService:
             "pages": max(1, math.ceil(total / safe_size)) if total else 0,
         }
 
+    def mark_executed(self, request_id: int, *, plan_id: int) -> dict[str, Any]:
+        row = self.repo.get_risk_request(request_id)
+        if row is None:
+            raise TradingRiskRequestNotFoundError(f"风控请求 {request_id} 不存在")
+        if row.status not in {"completed", "executed"}:
+            raise ValueError(f"风控请求 {request_id} 尚未完成，不能标记为已执行")
+        updated = self.repo.update_risk_request(request_id, {
+            "status": "executed",
+            "progress": 100,
+            "progress_message": f"交易计划 #{plan_id} 已执行",
+        })
+        return self._serialize(updated or row, include_result=True)
+
     def _reconcile_runtime_status(self, row: TradingRiskRequestRecord) -> TradingRiskRequestRecord:
         if row.status not in {"pending", "processing", "cancel_requested"}:
             return row
@@ -284,6 +303,7 @@ class TradingRiskRequestService:
     def _serialize(cls, row: TradingRiskRequestRecord, *, include_result: bool) -> dict[str, Any]:
         return {
             "id": int(row.id),
+            "record_id": row.record_id or cls._fallback_record_id(row),
             "task_id": row.task_id,
             "query_id": row.query_id,
             "trace_id": row.trace_id,
@@ -312,6 +332,20 @@ class TradingRiskRequestService:
             "completed_at": row.completed_at.isoformat() if row.completed_at else None,
             "updated_at": row.updated_at.isoformat() if row.updated_at else None,
         }
+
+    def _next_record_id(self, stock_code: str, created_at: datetime) -> str:
+        normalized_code = "".join(char for char in str(stock_code) if char.isalnum()) or "UNKNOWN"
+        prefix = f"{normalized_code}{created_at.strftime('%Y%m%d%H%M%S')}"
+        sequence = self.repo.next_risk_request_record_sequence(prefix)
+        if sequence > 99:
+            raise RuntimeError(f"同一秒内风控请求超过两位序号容量: {prefix}")
+        return f"{prefix}{sequence:02d}"
+
+    @staticmethod
+    def _fallback_record_id(row: TradingRiskRequestRecord) -> str:
+        created_at = row.created_at or utc_naive_now()
+        stock_code = "".join(char for char in str(row.stock_code or "UNKNOWN") if char.isalnum()) or "UNKNOWN"
+        return f"{stock_code}{created_at.strftime('%Y%m%d%H%M%S')}{int(row.id or 0) % 100:02d}"
 
     @staticmethod
     def _json_dump(value: Any) -> str:

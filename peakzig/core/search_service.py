@@ -16,6 +16,7 @@ import re
 import threading
 import time
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -1711,10 +1712,12 @@ class SearXNGSearchProvider(BaseSearchProvider):
     PUBLIC_INSTANCES_POOL_LIMIT = 20
     PUBLIC_INSTANCES_MAX_ATTEMPTS = 3
     PUBLIC_INSTANCES_TIMEOUT_SECONDS = 5
+    PUBLIC_INSTANCE_FAILURE_TTL_SECONDS = 600
     SELF_HOSTED_TIMEOUT_SECONDS = 10
 
     _public_instances_cache: Optional[Tuple[float, List[str]]] = None
     _public_instances_stale_retry_after: float = 0.0
+    _public_instance_failures: Dict[str, float] = {}
     _public_instances_lock = threading.Lock()
 
     def __init__(self, base_urls: Optional[List[str]] = None, *, use_public_instances: bool = False):
@@ -1735,6 +1738,28 @@ class SearXNGSearchProvider(BaseSearchProvider):
         with cls._public_instances_lock:
             cls._public_instances_cache = None
             cls._public_instances_stale_retry_after = 0.0
+            cls._public_instance_failures = {}
+
+    @classmethod
+    def _eligible_public_instances(cls, urls: List[str]) -> List[str]:
+        now = time.time()
+        with cls._public_instances_lock:
+            cls._public_instance_failures = {
+                url: retry_at
+                for url, retry_at in cls._public_instance_failures.items()
+                if retry_at > now
+            }
+            return [url for url in urls if cls._public_instance_failures.get(url, 0.0) <= now]
+
+    @classmethod
+    def _mark_public_instance_failed(cls, url: str) -> None:
+        with cls._public_instances_lock:
+            cls._public_instance_failures[url] = time.time() + cls.PUBLIC_INSTANCE_FAILURE_TTL_SECONDS
+
+    @classmethod
+    def _mark_public_instance_succeeded(cls, url: str) -> None:
+        with cls._public_instances_lock:
+            cls._public_instance_failures.pop(url, None)
 
     @staticmethod
     def _parse_http_error(response) -> str:
@@ -2034,7 +2059,7 @@ class SearXNGSearchProvider(BaseSearchProvider):
             timeout = self.SELF_HOSTED_TIMEOUT_SECONDS
             empty_error = "SearXNG 未配置可用实例"
         elif self._use_public_instances:
-            public_instances = self._get_public_instances()
+            public_instances = self._eligible_public_instances(self._get_public_instances())
             candidates = self._rotate_candidates(
                 public_instances,
                 max_attempts=min(len(public_instances), self.PUBLIC_INSTANCES_MAX_ATTEMPTS),
@@ -2070,6 +2095,8 @@ class SearXNGSearchProvider(BaseSearchProvider):
             )
             response.search_time = time.time() - start_time
             if response.success:
+                if self._use_public_instances:
+                    self._mark_public_instance_succeeded(base_url)
                 logger.info(
                     "[%s] 搜索 '%s' 成功，实例=%s，返回 %s 条结果，耗时 %.2fs",
                     self.name,
@@ -2080,6 +2107,8 @@ class SearXNGSearchProvider(BaseSearchProvider):
                 )
                 return response
 
+            if self._use_public_instances:
+                self._mark_public_instance_failed(base_url)
             errors.append(f"{base_url}: {response.error_message or '未知错误'}")
             logger.warning("[%s] 实例 %s 搜索失败: %s", self.name, base_url, response.error_message)
 
@@ -2128,6 +2157,7 @@ class SearchService:
     FUTURE_TOLERANCE_DAYS = 1
     ANALYTICAL_INTEL_LOOKBACK_DAYS = 180
     ANALYTICAL_INTEL_DIMENSIONS = {"market_analysis", "earnings"}
+    COMMUNITY_INTEL_LOOKBACK_DAYS = 14
     _CHINESE_TEXT_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
     _US_STOCK_RE = re.compile(r"^[A-Za-z]{1,5}(\.[A-Za-z])?$")
     _DIRECT_NEWS_CATEGORY = "direct_company_news"
@@ -2266,6 +2296,11 @@ class SearchService:
         searxng_public_instances_enabled: bool = True,
         news_max_age_days: int = 3,
         news_strategy_profile: str = "short",
+        community_intelligence_enabled: bool = True,
+        xueqiu_token: Optional[str] = None,
+        taoguba_cookie: Optional[str] = None,
+        eastmoney_guba_cookie: Optional[str] = None,
+        kaipanla_token: Optional[str] = None,
     ):
         """
         初始化搜索服务
@@ -2299,6 +2334,13 @@ class SearchService:
             self.news_strategy_profile,
             NEWS_STRATEGY_WINDOWS["short"],
         )
+        self.community_intelligence_enabled = bool(community_intelligence_enabled)
+        self._community_credentials = {
+            "xueqiu.com": (xueqiu_token or "").strip(),
+            "tgb.cn": (taoguba_cookie or "").strip(),
+            "guba.eastmoney.com": (eastmoney_guba_cookie or "").strip(),
+            "kaipanla.com": (kaipanla_token or "").strip(),
+        }
 
         # 初始化搜索引擎（按优先级排序）
         # 1. Bocha 优先（中文搜索优化，AI摘要）
@@ -4057,7 +4099,6 @@ class SearchService:
             {维度名称: SearchResponse} 字典
         """
         results = {}
-        search_count = 0
 
         is_foreign = self._is_foreign_stock(stock_code)
         is_index_etf = self.is_index_or_etf(stock_code, stock_name)
@@ -4165,6 +4206,16 @@ class SearchService:
                     'tavily_topic': None,
                     'strict_freshness': False,
                 },
+                *([{
+                    'name': 'community_sentiment',
+                    'query': (
+                        f"{stock_name} {stock_code} 讨论 观点 热度 分歧 "
+                        "(site:tgb.cn OR site:xueqiu.com OR site:guba.eastmoney.com OR site:kaipanla.com)"
+                    ),
+                    'desc': '财经社区',
+                    'tavily_topic': None,
+                    'strict_freshness': False,
+                }] if self.community_intelligence_enabled and not is_index_etf else []),
             ]
         
         search_days = self._effective_news_window_days()
@@ -4185,22 +4236,21 @@ class SearchService:
             provider_max_results,
         )
         
-        # 轮流使用不同的搜索引擎
-        provider_index = 0
-        
-        for dim in search_dimensions:
-            if search_count >= max_searches:
-                break
-            
-            # 选择搜索引擎（轮流使用）
-            available_providers = [p for p in self._providers if p.is_available]
-            if not available_providers:
-                break
-            
-            provider = available_providers[provider_index % len(available_providers)]
-            provider_index += 1
-            
+        available_providers = [provider for provider in self._providers if provider.is_available]
+        selected_dimensions = search_dimensions[:max(0, int(max_searches))]
+        if not available_providers or not selected_dimensions:
+            return results
+
+        assigned_dimensions = [
+            (dim, available_providers[index % len(available_providers)])
+            for index, dim in enumerate(selected_dimensions)
+        ]
+
+        def search_dimension(dim: Dict[str, Any], provider: BaseSearchProvider) -> Tuple[str, SearchResponse]:
             request_days = (
+                self.COMMUNITY_INTEL_LOOKBACK_DAYS
+                if dim['name'] == 'community_sentiment'
+                else
                 self.ANALYTICAL_INTEL_LOOKBACK_DAYS
                 if dim['name'] in self.ANALYTICAL_INTEL_DIMENSIONS
                 else search_days
@@ -4241,6 +4291,14 @@ class SearchService:
                     keep_unknown=True,
                     log_scope=f"{stock_code}:{provider.name}:{dim['name']}",
                 )
+            elif dim['name'] == 'community_sentiment':
+                filtered_response = self._filter_news_response(
+                    response,
+                    search_days=self.COMMUNITY_INTEL_LOOKBACK_DAYS,
+                    max_results=provider_max_results,
+                    keep_unknown=True,
+                    log_scope=f"{stock_code}:{provider.name}:{dim['name']}",
+                )
             else:
                 filtered_response = self._normalize_and_limit_response(
                     response,
@@ -4262,9 +4320,9 @@ class SearchService:
                 filtered_response,
                 max_results=target_per_dimension,
             )
-            results[dim['name']] = filtered_response
-            search_count += 1
-            
+            if dim['name'] == 'community_sentiment':
+                filtered_response = self._enrich_authenticated_community_results(filtered_response)
+
             if response.success:
                 logger.info(
                     "[情报搜索] %s: 原始=%s条, 过滤后=%s条",
@@ -4274,11 +4332,89 @@ class SearchService:
                 )
             else:
                 logger.warning(f"[情报搜索] {dim['desc']}: 搜索失败 - {response.error_message}")
-            
-            # 短暂延迟避免请求过快
-            time.sleep(0.5)
-        
-        return results
+            return dim['name'], filtered_response
+
+        completed_results: Dict[str, SearchResponse] = {}
+        with ThreadPoolExecutor(max_workers=min(3, len(assigned_dimensions))) as executor:
+            future_to_dimension = {
+                executor.submit(search_dimension, dim, provider): (dim, provider)
+                for dim, provider in assigned_dimensions
+            }
+            for future in as_completed(future_to_dimension):
+                dim, provider = future_to_dimension[future]
+                try:
+                    name, response = future.result()
+                except Exception as exc:
+                    logger.warning("[情报搜索] %s: 并发搜索失败 - %s", dim['desc'], exc)
+                    name = dim['name']
+                    response = SearchResponse(
+                        query=dim['query'],
+                        results=[],
+                        provider=provider.name,
+                        success=False,
+                        error_message=str(exc),
+                    )
+                completed_results[name] = response
+
+        return {
+            dim['name']: completed_results[dim['name']]
+            for dim in selected_dimensions
+            if dim['name'] in completed_results
+        }
+
+    @staticmethod
+    def _community_platform(url: str) -> tuple[str, str]:
+        hostname = (urlparse(url).hostname or "").lower()
+        mappings = (
+            ("xueqiu.com", "雪球"),
+            ("tgb.cn", "淘股吧"),
+            ("guba.eastmoney.com", "东方财富股吧"),
+            ("kaipanla.com", "开盘啦"),
+        )
+        for domain, label in mappings:
+            if hostname == domain or hostname.endswith(f".{domain}"):
+                return domain, label
+        return "", "财经社区"
+
+    def _community_request_headers(self, url: str) -> Optional[Dict[str, str]]:
+        domain, _label = self._community_platform(url)
+        credential = self._community_credentials.get(domain, "")
+        if not domain or not credential:
+            return None
+        headers = {
+            "Accept": "text/html,application/xhtml+xml",
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+        }
+        if domain == "xueqiu.com":
+            headers["Cookie"] = credential if "=" in credential else f"xq_a_token={credential}"
+        elif domain in {"tgb.cn", "guba.eastmoney.com"}:
+            headers["Cookie"] = credential
+        elif domain == "kaipanla.com":
+            headers["Authorization"] = credential if credential.lower().startswith("bearer ") else f"Bearer {credential}"
+        return headers
+
+    def _enrich_authenticated_community_results(self, response: SearchResponse) -> SearchResponse:
+        if not response.success or not response.results:
+            return response
+        for result in response.results[:2]:
+            domain, platform = self._community_platform(result.url)
+            if domain:
+                result.source = platform
+            headers = self._community_request_headers(result.url)
+            if not headers:
+                continue
+            try:
+                page = requests.get(result.url, headers=headers, timeout=5, allow_redirects=True)
+                page.raise_for_status()
+                article = Article(result.url, language="zh")
+                article.set_html(page.text)
+                article.parse()
+                text = " ".join(line.strip() for line in article.text.splitlines() if line.strip())
+                if len(text) > len(result.snippet or ""):
+                    result.snippet = text[:600]
+            except Exception as exc:
+                logger.info("[%s] 社区正文补充失败，保留搜索摘要: %s", platform, type(exc).__name__)
+        return response
     
     def format_intel_report(self, intel_results: Dict[str, SearchResponse], stock_name: str) -> str:
         """
@@ -4294,7 +4430,7 @@ class SearchService:
         lines = [f"【{stock_name} 情报搜索结果】"]
         
         # 维度展示顺序
-        display_order = ['latest_news', 'announcements', 'market_analysis', 'risk_check', 'earnings', 'industry']
+        display_order = ['latest_news', 'announcements', 'market_analysis', 'risk_check', 'earnings', 'industry', 'community_sentiment']
 
         dim_labels = {
             'latest_news': '📰 最新消息',
@@ -4303,6 +4439,7 @@ class SearchService:
             'risk_check': '⚠️ 风险排查',
             'earnings': '📊 业绩预期',
             'industry': '🏭 行业分析',
+            'community_sentiment': '💬 财经社区观点（仅作情绪与分歧证据）',
         }
 
         for dim_name in display_order:
@@ -4571,6 +4708,11 @@ def get_search_service() -> SearchService:
                     searxng_public_instances_enabled=config.searxng_public_instances_enabled,
                     news_max_age_days=config.news_max_age_days,
                     news_strategy_profile=getattr(config, "news_strategy_profile", "short"),
+                    community_intelligence_enabled=getattr(config, "community_intelligence_enabled", True),
+                    xueqiu_token=getattr(config, "xueqiu_token", None),
+                    taoguba_cookie=getattr(config, "taoguba_cookie", None),
+                    eastmoney_guba_cookie=getattr(config, "eastmoney_guba_cookie", None),
+                    kaipanla_token=getattr(config, "kaipanla_token", None),
                 )
     
     return _search_service

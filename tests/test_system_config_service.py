@@ -103,6 +103,22 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         self.assertEqual(items["LLM_HERMES_EXTRA_HEADERS"]["value"], payload["mask_token"])
         self.assertTrue(items["LLM_HERMES_EXTRA_HEADERS"]["is_masked"])
 
+    def test_get_config_masks_community_credentials(self) -> None:
+        self._rewrite_env(
+            "COMMUNITY_INTELLIGENCE_ENABLED=true",
+            "XUEQIU_TOKEN=xq-secret",
+            "TAOGUBA_COOKIE=sid=tgb-secret",
+            "EASTMONEY_GUBA_COOKIE=sid=em-secret",
+            "KAIPANLA_TOKEN=kpl-secret",
+        )
+
+        payload = self.service.get_config(include_schema=True)
+        items = {item["key"]: item for item in payload["items"]}
+        for key in ("XUEQIU_TOKEN", "TAOGUBA_COOKIE", "EASTMONEY_GUBA_COOKIE", "KAIPANLA_TOKEN"):
+            self.assertEqual(items[key]["value"], payload["mask_token"])
+            self.assertTrue(items[key]["is_masked"])
+            self.assertTrue(items[key]["raw_value_exists"])
+
     def test_hermes_saved_secret_changed_port_does_not_send_request(self) -> None:
         self._rewrite_env(
             "STOCK_LIST=600519,000001",

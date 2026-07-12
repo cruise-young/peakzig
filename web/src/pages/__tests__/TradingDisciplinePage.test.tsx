@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildRiskImageFilename } from '../../utils/tradingRiskRecord';
 import TradingDisciplinePage from '../TradingDisciplinePage';
 
 const {
@@ -212,7 +213,7 @@ const report = {
       upsidePct: 10.9,
       invalidation: '跌破1.14',
     }],
-    dataSources: [{ dataPoint: '收盘价', value: '1.19', source: 'test-provider', date: '2026-07-11' }],
+    dataSources: [{ dataPoint: '社区观点', value: '多空分歧加大', source: '淘股吧', date: '2026-07-11', url: 'https://www.tgb.cn/a/123' }],
     advisoryVetoes: [],
     dataQuality: 'high',
   },
@@ -223,7 +224,19 @@ const report = {
     unknownQuestionCount: 0, diagnosticStatus: 'normal',
     diagnosticReason: '数据与模型调用正常',
     diagnosticComponents: { llm: { status: 'normal', label: 'LLM', message: 'Codex CLI 返回结构化结果' } },
-    dataSources: [{ dataPoint: '收盘价', value: '1.19', source: 'test-provider', date: '2026-07-11' }],
+    performance: {
+      totalMs: 42000,
+      primaryLlmMs: 25000,
+      stages: [
+        { key: 'prepare', label: '准备模板与交易上下文', durationMs: 1000, status: 'completed' },
+        { key: 'primary_analysis', label: '行情、情报与首轮 Agent', durationMs: 35000, status: 'completed' },
+        { key: 'matrix_enrichment', label: '缺失问题轻量补充', durationMs: 5000, status: 'completed' },
+      ],
+    },
+    dataSources: [
+      { dataPoint: '收盘价', value: '1.19', source: 'test-provider', date: '2026-07-11' },
+      { dataPoint: '社区观点', value: '多空分歧加大', source: '淘股吧', date: '2026-07-11', url: 'https://www.tgb.cn/a/123' },
+    ],
     dimensions: [{ key: 'technical' as const, title: '技术面', source: 'model', dataStatus: 'available', sources: ['test-provider'], evidence: ['平台突破'] }],
   },
   template,
@@ -237,7 +250,7 @@ const report = {
 };
 
 const processingRequest = {
-  id: 11, taskId: 'task-11', queryId: 'task-11', traceId: 'task-11',
+  id: 11, recordId: '5124802026071110000001', taskId: 'task-11', queryId: 'task-11', traceId: 'task-11',
   stockCode: '512480', stockName: null, sector: '半导体', holdingPeriod: '5d', emotionState: 'calm',
   status: 'processing' as const, progress: 35, progressMessage: '正在获取行情',
   request: {}, result: null, decisionSources: null, createdAt: '2026-07-11T10:00:00', updatedAt: '2026-07-11T10:00:01',
@@ -262,6 +275,10 @@ const completedRequest = {
 };
 
 describe('TradingDisciplinePage', () => {
+  it('uses the persistent request record ID as the PNG filename', () => {
+    expect(buildRiskImageFilename('5124802026071110000001', '512480')).toBe('5124802026071110000001.png');
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     getProfile.mockResolvedValue({
@@ -317,24 +334,47 @@ describe('TradingDisciplinePage', () => {
     expect(await screen.findByRole('article', { name: '交易纪律风险报告' })).toBeInTheDocument();
     expect(screen.getAllByText('82.0').length).toBeGreaterThan(0);
     expect(screen.getByText('场内 ETF')).toBeInTheDocument();
-    expect(screen.getAllByText('明确入场信号').length).toBeGreaterThan(0);
     expect(screen.getByText('早盘')).toBeInTheDocument();
-    expect(screen.getByText('按入场信号执行')).toBeInTheDocument();
-    expect(screen.getByText('纪律允许仓位')).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '多维决策矩阵' })).toBeInTheDocument();
+    const matrixText = screen.getByRole('region', { name: '多维决策矩阵' }).textContent || '';
+    expect(matrixText.indexOf('技术面')).toBeLessThan(matrixText.indexOf('基本面'));
+    expect(matrixText.indexOf('基本面')).toBeLessThan(matrixText.indexOf('资金面'));
+    expect(matrixText.indexOf('资金面')).toBeLessThan(matrixText.indexOf('市场情绪'));
+    expect(matrixText.indexOf('市场情绪')).toBeLessThan(matrixText.indexOf('估值'));
+    expect(screen.getAllByText('强制必填')).toHaveLength(4);
     expect(screen.getByText('需求恢复不及预期')).toBeInTheDocument();
     expect(screen.getByText('研究闸门通过')).toBeInTheDocument();
     expect(screen.getAllByText('test-provider').length).toBeGreaterThan(0);
+    expect(screen.getAllByRole('link', { name: '淘股吧' }).some((link) => link.getAttribute('href') === 'https://www.tgb.cn/a/123')).toBe(true);
     expect(screen.getByRole('heading', { name: '决策信息来源' })).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: '风控执行耗时' })).toHaveTextContent('总计 42.0 秒');
+    expect(screen.getByRole('region', { name: '风控执行耗时' })).toHaveTextContent('首轮 LLM 25.0 秒');
     expect(screen.getAllByText('codex_cli').length).toBeGreaterThan(0);
-    expect(screen.getByText('双层评分与最终闸门')).toBeInTheDocument();
+    expect(screen.queryByText('双层评分与最终闸门')).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: '消息面与市场环境' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: '技术结构' })).not.toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: '结论与依据' })).toBeInTheDocument();
+    expect(screen.queryByRole('columnheader', { name: '推导逻辑' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '导出文档' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '导出图片' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '发送飞书' }));
     await waitFor(() => expect(notifyRiskToFeishu).toHaveBeenCalledWith(11));
 
+    fireEvent.click(screen.getByRole('button', { name: '执行计划' }));
+    const executionRegion = screen.getByRole('region', { name: '用户执行计划' });
+    expect(executionRegion).toHaveTextContent('还有 3 项需要填写或确认');
+    expect(screen.getByLabelText('买入时间')).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByLabelText('买入价格')).toHaveValue(1.19);
+    expect(screen.getByLabelText('用户止损线')).toHaveValue(1.14);
+    expect(screen.getByLabelText('用户止盈线')).toHaveValue(1.32);
+    expect(executionRegion).toHaveTextContent('相对当前价 +0.00%');
+    expect(executionRegion).toHaveTextContent('相对买入价 -4.20%');
+    expect(executionRegion).toHaveTextContent('相对买入价 +10.92%');
+    expect(createPlan).not.toHaveBeenCalled();
+
     fireEvent.change(screen.getByLabelText('买入时间'), { target: { value: '2026-07-13T09:35' } });
-    fireEvent.change(screen.getByLabelText('买入仓位 %'), { target: { value: '4' } });
+    fireEvent.change(screen.getByLabelText('买入数量（手）'), { target: { value: '4' } });
+    fireEvent.change(screen.getByLabelText('买入价格'), { target: { value: '1.2' } });
     fireEvent.change(screen.getByLabelText('用户止损线'), { target: { value: '1.13' } });
     fireEvent.change(screen.getByLabelText('用户止盈线'), { target: { value: '1.35' } });
     fireEvent.change(screen.getByLabelText('最终买入原因'), { target: { value: '九维证据通过且量价信号确认' } });
@@ -342,7 +382,10 @@ describe('TradingDisciplinePage', () => {
 
     await waitFor(() => expect(createPlan).toHaveBeenCalledWith(expect.objectContaining({
       action: 'buy',
-      requestedPositionPct: 4,
+      entryPrice: 1.2,
+      requestedPositionPct: null,
+      requestedQuantity: 400,
+      lotSize: 100,
       stopLoss: 1.13,
       targetPrice: 1.35,
       sourcePayload: expect.objectContaining({
@@ -350,13 +393,66 @@ describe('TradingDisciplinePage', () => {
         decision_matrix_snapshot: report.researchFusion,
         user_execution: {
           buyTime: '2026-07-13T09:35',
-          positionPct: 4,
+          buyLots: 4,
+          buyQuantity: 400,
+          buyPrice: 1.2,
           finalReason: '九维证据通过且量价信号确认',
           takeProfit: 1.35,
           stopLoss: 1.13,
         },
       }),
     })));
+    expect(executionRegion).toHaveTextContent('九维决策表和用户执行输入已保存，等待最终确认');
+    fireEvent.click(screen.getByRole('tab', { name: '请求记录' }));
+    expect(screen.getByText('已执行')).toBeInTheDocument();
+  });
+
+  it('collapses unsupported optional dimensions but keeps required dimensions readable', async () => {
+    const optionalKeys = new Set(['valuation', 'moat', 'business_model', 'industry', 'supply_chain']);
+    const sparseReport = {
+      ...report,
+      researchFusion: {
+        ...report.researchFusion,
+        dimensions: report.researchFusion.dimensions.map((dimension) => optionalKeys.has(dimension.key) ? {
+          ...dimension,
+          dataStatus: 'missing' as const,
+          evidence: [],
+          sources: [],
+          checks: dimension.checks.map((check) => ({
+            ...check,
+            status: 'unknown' as const,
+            answer: '未核验：本次分析没有获得足以回答该问题的可验证数据。',
+            value: '',
+            evidence: [],
+            sources: [],
+          })),
+        } : dimension.key === 'money_flow' ? {
+          ...dimension,
+          checks: dimension.checks.map((check) => ({
+            ...check,
+            status: 'unknown' as const,
+            answer: '未核验：本次分析没有获得足以回答该问题的可验证数据。',
+            value: '',
+            evidence: [],
+            sources: [],
+          })),
+        } : dimension),
+      },
+    };
+    getRiskRequest.mockResolvedValue({ ...completedRequest, result: sparseReport });
+
+    render(<MemoryRouter><TradingDisciplinePage /></MemoryRouter>);
+    fireEvent.change(await screen.findByLabelText('股票代码'), { target: { value: '512480' } });
+    fireEvent.click(screen.getByRole('button', { name: '生成风险报告' }));
+
+    const matrix = await screen.findByRole('region', { name: '多维决策矩阵' });
+    expect(matrix).toHaveTextContent('资金面必答问题');
+    expect(matrix).toHaveTextContent('市场情绪必答问题');
+    expect(matrix).not.toHaveTextContent('估值必答问题');
+    expect(matrix).not.toHaveTextContent('护城河必答问题');
+    expect(matrix).not.toHaveTextContent('产业链必答问题');
+    expect(matrix).toHaveTextContent('本次未获得足以核验“资金面必答问题”的可验证数据');
+    expect(screen.getAllByText(/暂无可验证数据，本次不展开子问题/)).toHaveLength(5);
   });
 
   it('edits and versions the Agent report template separately from the four inputs', async () => {

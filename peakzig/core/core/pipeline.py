@@ -243,6 +243,11 @@ class StockAnalysisPipeline:
                 searxng_public_instances_enabled=self.config.searxng_public_instances_enabled,
                 news_max_age_days=self.config.news_max_age_days,
                 news_strategy_profile=getattr(self.config, "news_strategy_profile", "short"),
+                community_intelligence_enabled=getattr(self.config, "community_intelligence_enabled", True),
+                xueqiu_token=getattr(self.config, "xueqiu_token", None),
+                taoguba_cookie=getattr(self.config, "taoguba_cookie", None),
+                eastmoney_guba_cookie=getattr(self.config, "eastmoney_guba_cookie", None),
+                kaipanla_token=getattr(self.config, "kaipanla_token", None),
             )
         except Exception as exc:
             logger.warning("搜索服务初始化失败，将以无搜索模式运行: %s", exc, exc_info=True)
@@ -344,9 +349,12 @@ class StockAnalysisPipeline:
                 )
                 return True, None
 
+            # 交易风控一次取足 Agent 所需历史，避免随后为深历史再走一轮数据源。
+            history_days = 240 if self.query_source == "trading_risk" else 30
+
             # 从数据源获取数据
             logger.info(f"{stock_name}({code}) 开始从数据源获取数据...")
-            df, source_name = self.fetcher_manager.get_daily_data(code, days=30)
+            df, source_name = self.fetcher_manager.get_daily_data(code, days=history_days)
 
             if df is None or df.empty:
                 return False, "获取数据为空"
@@ -1293,29 +1301,56 @@ class StockAnalysisPipeline:
                 logger.info(f"[{code}] Agent mode: local intelligence evidence injected into news_context")
 
             agent_news_response = None
+            agent_intel_results = {}
             if self.search_service is not None and self.search_service.is_available:
                 try:
-                    agent_news_response = self.search_service.search_stock_news(
-                        stock_code=code,
-                        stock_name=stock_name,
-                        max_results=5,
+                    is_trading_risk = bool(
+                        isinstance(portfolio_context, dict)
+                        and isinstance(portfolio_context.get("risk_report_template"), dict)
                     )
-                    if agent_news_response.success and agent_news_response.results:
-                        fresh_news_context = agent_news_response.to_context(max_results=5)
+                    if is_trading_risk:
+                        agent_intel_results = self.search_service.search_comprehensive_intel(
+                            stock_code=code,
+                            stock_name=stock_name,
+                            max_searches=7,
+                        )
+                        fresh_news_context = self.search_service.format_intel_report(
+                            agent_intel_results,
+                            stock_name,
+                        ) if agent_intel_results else ""
+                        agent_news_response = agent_intel_results.get("latest_news")
+                        result_count = sum(
+                            len(response.results)
+                            for response in agent_intel_results.values()
+                            if response.success and response.results
+                        )
+                    else:
+                        agent_news_response = self.search_service.search_stock_news(
+                            stock_code=code,
+                            stock_name=stock_name,
+                            max_results=5,
+                        )
+                        fresh_news_context = (
+                            agent_news_response.to_context(max_results=5)
+                            if agent_news_response.success and agent_news_response.results
+                            else ""
+                        )
+                        result_count = len(agent_news_response.results) if agent_news_response else 0
+                    if fresh_news_context and result_count:
                         existing = initial_context.get("news_context")
                         initial_context["news_context"] = (
                             f"{existing}\n\n{fresh_news_context}"
                             if existing
                             else fresh_news_context
                         )
-                        initial_context["news_result_count"] = len(agent_news_response.results)
+                        initial_context["news_result_count"] = result_count
                         logger.info(
-                            "[%s] Agent mode: injected %s fresh news items into analysis context",
+                            "[%s] Agent mode: injected %s web intelligence items into analysis context",
                             code,
-                            len(agent_news_response.results),
+                            result_count,
                         )
                 except Exception as e:
-                    logger.warning("[%s] Agent mode pre-analysis news fetch failed: %s", code, e)
+                    logger.warning("[%s] Agent mode pre-analysis web intelligence fetch failed: %s", code, e)
 
             # Issue #1066: ensure deep history is in DB before agent tools run
             self._ensure_agent_history(code)
@@ -1394,6 +1429,23 @@ class StockAnalysisPipeline:
             )
             if result:
                 result.query_id = query_id
+                intelligence_evidence = []
+                for dimension, response in agent_intel_results.items():
+                    if not response.success:
+                        continue
+                    for item in response.results:
+                        payload = item if isinstance(item, dict) else getattr(item, "__dict__", {})
+                        intelligence_evidence.append({
+                            "dimension": dimension,
+                            "query": response.query,
+                            "provider": response.provider,
+                            "title": payload.get("title"),
+                            "snippet": payload.get("snippet"),
+                            "url": payload.get("url"),
+                            "source": payload.get("source"),
+                            "published_date": payload.get("published_date"),
+                        })
+                result.intelligence_evidence = intelligence_evidence[:30]
             # Agent weak integrity: placeholder fill only, no LLM retry
             if result and getattr(self.config, "report_integrity_enabled", False):
                 from peakzig.core.analyzer import check_content_integrity, apply_placeholder_fill
@@ -1457,6 +1509,18 @@ class StockAnalysisPipeline:
             # Persist the exact news batch that entered the Agent context.
             if self.search_service is not None and self.search_service.is_available:
                 try:
+                    if agent_intel_results:
+                        query_context = self._build_query_context(query_id=query_id)
+                        for dimension, response in agent_intel_results.items():
+                            if response.success and response.results:
+                                self.db.save_news_intel(
+                                    code=code,
+                                    name=resolved_stock_name,
+                                    dimension=dimension,
+                                    query=response.query,
+                                    response=response,
+                                    query_context=query_context,
+                                )
                     news_response = agent_news_response
                     if news_response is None:
                         news_response = self.search_service.search_stock_news(

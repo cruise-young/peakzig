@@ -71,7 +71,7 @@ def _completed_risk_result(request_id: int) -> tuple[dict, dict]:
     except TradingRiskRequestNotFoundError as exc:
         raise _not_found(exc)
     result = record.get("result")
-    if record.get("status") != "completed" or not isinstance(result, dict):
+    if record.get("status") not in {"completed", "executed"} or not isinstance(result, dict):
         raise HTTPException(
             status_code=409,
             detail={"error": "report_not_ready", "message": "风控报告尚未完成，暂不能导出或发送"},
@@ -297,6 +297,14 @@ def evaluate_candidates(request: DisciplineBatchEvaluateRequest) -> DisciplineBa
 def create_plan(request: TradePlanCreateRequest) -> TradePlanCreateResponse:
     try:
         payload = _service().create_plan(_candidate(request), expires_at=request.expires_at)
+        plan = payload.get("plan") if isinstance(payload.get("plan"), dict) else {}
+        source_payload = request.source_payload if isinstance(request.source_payload, dict) else {}
+        risk_request_id = source_payload.get("risk_request_id")
+        if plan.get("status") != "blocked" and isinstance(risk_request_id, int):
+            try:
+                _risk_request_service().mark_executed(risk_request_id, plan_id=int(plan["id"]))
+            except (TradingRiskRequestNotFoundError, ValueError, TypeError, KeyError) as exc:
+                logger.warning("交易计划已创建，但风控请求状态更新失败: %s", exc)
         return TradePlanCreateResponse.model_validate(payload)
     except ValueError as exc:
         raise _bad_request(exc)

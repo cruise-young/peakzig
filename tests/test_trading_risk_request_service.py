@@ -116,6 +116,24 @@ def test_request_lifecycle_persists_progress_result_and_sources(request_service)
     assert detail["result"]["research_fusion"]["model_dimension_count"] == 0
 
 
+def test_completed_request_can_be_marked_executed(request_service):
+    service, queue = request_service
+    submitted = service.submit(
+        stock_code="512480",
+        sector="半导体",
+        holding_period="swing",
+        emotion_state="neutral",
+    )
+    queue.run(submitted["task_id"])
+
+    executed = service.mark_executed(submitted["id"], plan_id=42)
+
+    assert executed["status"] == "executed"
+    assert executed["progress"] == 100
+    assert executed["progress_message"] == "交易计划 #42 已执行"
+    assert service.cancel(submitted["id"])["status"] == "executed"
+
+
 def test_request_list_is_paginated_at_ten_items(request_service):
     service, _queue = request_service
     for index in range(12):
@@ -132,6 +150,25 @@ def test_request_list_is_paginated_at_ten_items(request_service):
     assert first["pages"] == 2
     assert len(first["items"]) == 10
     assert len(second["items"]) == 2
+
+
+def test_record_id_uses_stock_timestamp_and_two_digit_sequence(request_service):
+    service, _queue = request_service
+    first = service.submit(
+        stock_code="600519",
+        sector="白酒",
+        holding_period="swing",
+        emotion_state="neutral",
+    )
+    second = service.submit(
+        stock_code="600519",
+        sector="白酒",
+        holding_period="swing",
+        emotion_state="neutral",
+    )
+
+    assert first["record_id"] == "6005192026071110000001"
+    assert second["record_id"] == "6005192026071110000002"
 
 
 def test_running_request_can_be_cancelled(request_service):

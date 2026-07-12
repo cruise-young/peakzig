@@ -237,6 +237,16 @@ class TestGenerationBackendFieldsRegistered(unittest.TestCase):
         for key, validation in expected.items():
             self.assertEqual(get_field_definition(key)["validation"], validation)
 
+    def test_community_credentials_are_sensitive_data_source_fields(self):
+        enabled = get_field_definition("COMMUNITY_INTELLIGENCE_ENABLED")
+        self.assertEqual(enabled["category"], "data_source")
+        self.assertEqual(enabled["ui_control"], "switch")
+        for key in ("XUEQIU_TOKEN", "TAOGUBA_COOKIE", "EASTMONEY_GUBA_COOKIE", "KAIPANLA_TOKEN"):
+            field = get_field_definition(key)
+            self.assertEqual(field["category"], "data_source")
+            self.assertTrue(field["is_sensitive"])
+            self.assertEqual(field["ui_control"], "password")
+
     def test_schema_response_groups_generation_backend_fields(self):
         schema = build_schema_response()
         self.assertEqual(schema["schema_version"], SCHEMA_VERSION)

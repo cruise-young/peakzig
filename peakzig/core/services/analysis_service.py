@@ -47,6 +47,28 @@ class AnalysisService:
         """初始化分析服务"""
         self.repo = AnalysisRepository()
         self.last_error: Optional[str] = None
+
+    def generate_structured_text(
+        self,
+        prompt: str,
+        *,
+        max_tokens: int = 4096,
+        timeout_seconds: int = 60,
+    ) -> Optional[str]:
+        """Run a bounded generation call without rebuilding the stock pipeline."""
+        try:
+            from peakzig.core.analyzer import GeminiAnalyzer
+            from peakzig.core.config import get_config
+
+            config = copy.copy(get_config())
+            configured_timeout = int(getattr(config, "generation_backend_timeout_seconds", timeout_seconds) or timeout_seconds)
+            config.generation_backend_timeout_seconds = max(1, min(configured_timeout, int(timeout_seconds)))
+            analyzer = GeminiAnalyzer(config=config)
+            return analyzer.generate_text(prompt, max_tokens=max_tokens, temperature=0.1)
+        except Exception as exc:
+            self.last_error = str(exc)
+            logger.warning("轻量结构化生成失败: %s", exc)
+            return None
     
     def analyze_stock(
         self,
@@ -260,6 +282,7 @@ class AnalysisService:
             },
             "dashboard": result.dashboard,
             "decision_matrix": getattr(result, "decision_matrix", None),
+            "intelligence_evidence": getattr(result, "intelligence_evidence", []) or [],
         }
         decision_signal_summary = getattr(result, "decision_signal_summary", None)
         if decision_signal_summary:

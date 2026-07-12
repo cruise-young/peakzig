@@ -51,6 +51,7 @@ export type TradeCandidateInput = {
   invalidation?: string | null;
   holdingPeriod?: string | null;
   requestedPositionPct?: number | null;
+  requestedQuantity?: number | null;
   lotSize?: number;
   dataQualityLevel?: string;
   confidence?: number | null;
@@ -222,6 +223,17 @@ export type TradingRiskDecisionSources = {
   enabledDimensionCount?: number | null;
   questionCoverage?: number | null;
   unknownQuestionCount?: number | null;
+  mandatoryQuestionCoverage?: number | null;
+  mandatoryEnrichment?: {
+    attempted?: boolean;
+    resultReceived?: boolean;
+    missingBefore?: number;
+    resolvedCount?: number;
+    remainingCount?: number;
+    queryId?: string | null;
+    modelUsed?: string | null;
+    error?: string | null;
+  } | null;
   diagnosticStatus?: string | null;
   diagnosticReason?: string | null;
   diagnosticComponents?: Record<string, {
@@ -230,7 +242,17 @@ export type TradingRiskDecisionSources = {
     message?: string;
     provider?: string;
   }>;
-  dataSources?: Array<{ dataPoint: string; value: string; source: string; date: string }>;
+  performance?: {
+    totalMs: number;
+    primaryLlmMs?: number | null;
+    stages: Array<{
+      key: string;
+      label: string;
+      durationMs: number;
+      status: 'completed' | 'degraded' | 'skipped' | string;
+    }>;
+  };
+  dataSources?: Array<{ dataPoint: string; value: string; source: string; date: string; url?: string }>;
   dimensions?: Array<{
     key: TradingRiskResearchDimensionKey;
     title: string;
@@ -341,6 +363,20 @@ export type TradingRiskAnalysis = {
     answerCoverage?: number;
     questionCoverage?: number;
     criticalQuestionCoverage?: number;
+    mandatoryQuestionCount?: number;
+    mandatorySupportedCount?: number;
+    mandatoryUnknownCount?: number;
+    mandatoryQuestionCoverage?: number;
+    mandatoryEnrichment?: {
+      attempted?: boolean;
+      resultReceived?: boolean;
+      missingBefore?: number;
+      resolvedCount?: number;
+      remainingCount?: number;
+      queryId?: string | null;
+      modelUsed?: string | null;
+      error?: string | null;
+    };
     consistency: string;
     gatePassed: boolean;
     gateReasons: string[];
@@ -410,7 +446,7 @@ export type TradingRiskAnalysis = {
       upsidePct?: number | null;
       invalidation: string;
     }>;
-    dataSources: Array<{ dataPoint: string; value: string; source: string; date: string }>;
+    dataSources: Array<{ dataPoint: string; value: string; source: string; date: string; url?: string }>;
     advisoryVetoes: Array<{ dimension: TradingRiskResearchDimensionKey; title: string; reason: string }>;
     dataQuality: string;
   };
@@ -420,6 +456,7 @@ export type TradingRiskAnalysis = {
   discipline: DisciplineEvaluation;
   phaseDecision: Record<string, unknown>;
   checklist: string[];
+  performance?: TradingRiskDecisionSources['performance'];
 };
 
 export type TradingRiskRequestStatus =
@@ -427,12 +464,14 @@ export type TradingRiskRequestStatus =
   | 'processing'
   | 'cancel_requested'
   | 'completed'
+  | 'executed'
   | 'failed'
   | 'cancelled'
   | 'interrupted';
 
 export type TradingRiskRequestRecord = {
   id: number;
+  recordId: string;
   taskId: string;
   queryId?: string | null;
   traceId?: string | null;
@@ -503,6 +542,7 @@ const toCandidatePayload = (input: TradeCandidateInput) => ({
   invalidation: input.invalidation || undefined,
   holding_period: input.holdingPeriod || undefined,
   requested_position_pct: input.requestedPositionPct ?? undefined,
+  requested_quantity: input.requestedQuantity ?? undefined,
   lot_size: input.lotSize || 100,
   data_quality_level: input.dataQualityLevel || 'medium',
   confidence: input.confidence ?? undefined,

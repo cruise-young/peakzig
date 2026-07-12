@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import json
 import re
+import time
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, Callable, Optional
 
 from peakzig.core.schemas.trading_discipline import TradeCandidate
 from peakzig.core.services.analysis_service import AnalysisService
-from peakzig.core.services.trading_decision_fusion_service import TradingDecisionFusionService
+from peakzig.core.services.trading_decision_fusion_service import (
+    MANDATORY_RESEARCH_DIMENSION_KEYS,
+    RESEARCH_DIMENSION_KEYS,
+    TradingDecisionFusionService,
+)
 from peakzig.core.services.trading_discipline_service import TradingDisciplineService
 from peakzig.core.services.trading_risk_template_service import TradingRiskTemplateService
 from peakzig.core.utils.sniper_points import parse_sniper_value
@@ -60,6 +66,21 @@ class TradingRiskAnalysisService:
         trace_id: Optional[str] = None,
         progress_callback: Optional[Callable[[int, str], None]] = None,
     ) -> dict[str, Any]:
+        overall_started = time.perf_counter()
+        stage_started = overall_started
+        stage_timings: list[dict[str, Any]] = []
+
+        def finish_stage(key: str, label: str, *, status: str = "completed") -> None:
+            nonlocal stage_started
+            now = time.perf_counter()
+            stage_timings.append({
+                "key": key,
+                "label": label,
+                "duration_ms": max(0, round((now - stage_started) * 1000)),
+                "status": status,
+            })
+            stage_started = now
+
         normalized_code = str(stock_code or "").strip().upper()
         if progress_callback:
             progress_callback(3, "正在准备风控模板与交易上下文")
@@ -94,6 +115,7 @@ class TradingRiskAnalysisService:
                 if dimension.get("enabled", True)
             ],
         }
+        finish_stage("prepare", "准备模板与交易上下文")
         def analysis_progress(progress: int, message: str) -> None:
             if progress_callback:
                 mapped = 8 + round(max(0, min(100, int(progress))) * 0.72)
@@ -122,6 +144,7 @@ class TradingRiskAnalysisService:
         if not analysis:
             reason = getattr(self.analysis_service, "last_error", None) or "智能体未返回可用分析结果"
             raise TradingRiskAnalysisError(reason)
+        finish_stage("primary_analysis", "行情、情报与首轮 Agent")
         if progress_callback:
             progress_callback(82, "Agent 分析完成，正在执行九维研究融合")
 
@@ -145,7 +168,7 @@ class TradingRiskAnalysisService:
         current_price = self._positive_number(meta.get("current_price"))
         entry_raw = strategy.get("ideal_buy")
         entry_low, entry_high = self._price_range(entry_raw)
-        entry_price = parse_sniper_value(entry_raw) or entry_low or current_price
+        entry_price = entry_low or parse_sniper_value(entry_raw) or current_price
         stop_loss = parse_sniper_value(strategy.get("stop_loss"))
         take_profit = parse_sniper_value(strategy.get("take_profit"))
 
@@ -238,23 +261,93 @@ class TradingRiskAnalysisService:
             self._text(details.get("risk_warning")),
             *(rule.summary for rule in evaluation.rules if rule.status in {"warn", "block"}),
         ])
+        fusion_kwargs = {
+            "template": template,
+            "model_action": model_action,
+            "entry_signal": entry_signal,
+            "details": details,
+            "dashboard": dashboard,
+            "catalysts": catalysts,
+            "news_risks": risk_alerts,
+            "current_price": current_price,
+            "stop_loss": stop_loss,
+            "take_profit": take_profit,
+            "data_quality": data_quality,
+            "change_pct": self._number(meta.get("change_pct")),
+            "entry_low": entry_low,
+            "entry_high": entry_high,
+            "technical_context": data_perspective,
+        }
+        raw_decision_matrix = report.get("decision_matrix")
+        intelligence_evidence = [
+            dict(item)
+            for item in report.get("intelligence_evidence") or []
+            if isinstance(item, Mapping)
+        ]
+        fusion_kwargs["intelligence_evidence"] = intelligence_evidence
         research_fusion = self.fusion_service.fuse(
-            raw_matrix=report.get("decision_matrix"),
-            template=template,
-            model_action=model_action,
-            entry_signal=entry_signal,
-            details=details,
-            dashboard=dashboard,
-            catalysts=catalysts,
-            news_risks=risk_alerts,
-            current_price=current_price,
-            stop_loss=stop_loss,
-            take_profit=take_profit,
-            data_quality=data_quality,
-            change_pct=self._number(meta.get("change_pct")),
-            entry_low=entry_low,
-            entry_high=entry_high,
+            raw_matrix=raw_decision_matrix,
+            **fusion_kwargs,
         )
+        finish_stage("initial_fusion", "九维初次融合")
+        mandatory_missing = self._mandatory_missing_questions(research_fusion)
+        enrichment_meta: dict[str, Any] = {
+            "attempted": False,
+            "triggered_by": "mandatory_dimension_gap",
+            "missing_before": len(mandatory_missing),
+            "resolved_count": 0,
+            "remaining_count": len(mandatory_missing),
+        }
+        if mandatory_missing:
+            enrichment_meta["attempted"] = True
+            if progress_callback:
+                progress_callback(84, f"前四维存在 {len(mandatory_missing)} 项证据缺口，正在轻量补充")
+
+            enrichment_text = None
+            generator = getattr(self.analysis_service, "generate_structured_text", None)
+            if callable(generator):
+                enrichment_text = generator(
+                    self._build_lightweight_enrichment_prompt(
+                        stock_code=normalized_code,
+                        stock_name=stock_name,
+                        missing_questions=mandatory_missing,
+                        report=report,
+                        research_fusion=research_fusion,
+                    ),
+                    max_tokens=4096,
+                    timeout_seconds=60,
+                )
+            enrichment_matrix = self._parse_lightweight_enrichment(enrichment_text, mandatory_missing)
+            if isinstance(enrichment_matrix, Mapping):
+                raw_decision_matrix = self._merge_decision_matrices(
+                    raw_decision_matrix,
+                    enrichment_matrix,
+                )
+                research_fusion = self.fusion_service.fuse(
+                    raw_matrix=raw_decision_matrix,
+                    **fusion_kwargs,
+                )
+                remaining = self._mandatory_missing_questions(research_fusion)
+                enrichment_meta.update({
+                    "result_received": True,
+                    "resolved_count": max(0, len(mandatory_missing) - len(remaining)),
+                    "remaining_count": len(remaining),
+                    "query_id": f"{analysis.get('query_id') or normalized_code}-matrix-enrichment",
+                    "model_used": meta.get("model_used"),
+                    "mode": "lightweight_structured_retry",
+                })
+            else:
+                enrichment_meta.update({
+                    "result_received": False,
+                    "mode": "lightweight_structured_retry",
+                    "error": getattr(self.analysis_service, "last_error", None) or "轻量补充未返回decision_matrix",
+                })
+        finish_stage(
+            "matrix_enrichment",
+            "缺失问题轻量补充",
+            status="completed" if enrichment_meta.get("result_received") else "skipped" if not mandatory_missing else "degraded",
+        )
+        research_fusion["mandatory_enrichment"] = enrichment_meta
         diagnostic_summary = self._mapping(analysis.get("diagnostic_summary"))
         diagnostic_components = self._mapping(diagnostic_summary.get("components"))
         daily_diagnostic = self._mapping(diagnostic_components.get("daily_data"))
@@ -319,6 +412,8 @@ class TradingRiskAnalysisService:
             "gate_passed": research_fusion["gate_passed"],
             "question_coverage": research_fusion.get("question_coverage"),
             "unknown_question_count": research_fusion.get("unknown_question_count"),
+            "mandatory_question_coverage": research_fusion.get("mandatory_question_coverage"),
+            "mandatory_enrichment": research_fusion.get("mandatory_enrichment"),
         }
         can_buy = (
             model_action in BUY_ACTIONS
@@ -367,6 +462,8 @@ class TradingRiskAnalysisService:
             "enabled_dimension_count": research_fusion["enabled_dimension_count"],
             "question_coverage": research_fusion.get("question_coverage"),
             "unknown_question_count": research_fusion.get("unknown_question_count"),
+            "mandatory_question_coverage": research_fusion.get("mandatory_question_coverage"),
+            "mandatory_enrichment": research_fusion.get("mandatory_enrichment"),
             "diagnostic_status": diagnostic_summary.get("status"),
             "diagnostic_reason": diagnostic_summary.get("reason"),
             "diagnostic_components": diagnostic_components,
@@ -425,8 +522,14 @@ class TradingRiskAnalysisService:
                     self._text(details.get("technical_analysis")),
                     self._mapping(data_perspective.get("price_position")),
                 ),
-                "ma_analysis": self._text(details.get("ma_analysis")),
-                "volume_analysis": self._text(details.get("volume_analysis")),
+                "ma_analysis": (
+                    self._text(details.get("ma_analysis"))
+                    or self._moving_average_summary(self._mapping(data_perspective.get("price_position")))
+                ),
+                "volume_analysis": (
+                    self._text(details.get("volume_analysis"))
+                    or self._volume_summary(self._mapping(data_perspective.get("volume_analysis")))
+                ),
                 "pattern_analysis": self._text(details.get("pattern_analysis")),
                 "price_position": self._mapping(data_perspective.get("price_position")),
                 "signal_attribution": signal_attribution,
@@ -464,6 +567,15 @@ class TradingRiskAnalysisService:
             "phase_decision": phase_decision,
             "checklist": checklist,
         }
+        finish_stage("discipline_report", "纪律闸门与报告生成")
+        diagnostic_llm = self._mapping(self._mapping(diagnostic_components.get("llm")).get("details"))
+        performance = {
+            "total_ms": max(0, round((time.perf_counter() - overall_started) * 1000)),
+            "primary_llm_ms": self._number(diagnostic_llm.get("duration_ms")),
+            "stages": stage_timings,
+        }
+        response["performance"] = performance
+        decision_sources["performance"] = performance
         if progress_callback:
             progress_callback(96, "风控结论已生成，正在保存请求记录")
         return response
@@ -482,6 +594,212 @@ class TradingRiskAnalysisService:
             return cls._unique_texts([cls._text(item) for item in value])
         text = cls._text(value)
         return [text] if text else []
+
+    @classmethod
+    def _mandatory_missing_questions(cls, fusion: Mapping[str, Any]) -> list[dict[str, str]]:
+        missing: list[dict[str, str]] = []
+        dimensions = fusion.get("dimensions") if isinstance(fusion, Mapping) else None
+        if not isinstance(dimensions, list):
+            return missing
+        for item in dimensions:
+            dimension = cls._mapping(item)
+            key = cls._text(dimension.get("key"))
+            if key not in MANDATORY_RESEARCH_DIMENSION_KEYS:
+                continue
+            checks = dimension.get("checks")
+            if not isinstance(checks, list):
+                continue
+            for raw_check in checks:
+                check = cls._mapping(raw_check)
+                unavailable_reason = cls._text(check.get("unavailable_reason"))
+                if check.get("status") in {"supported", "risk"} and "未提供该项证据" not in unavailable_reason:
+                    continue
+                missing.append({
+                    "dimension": key,
+                    "key": cls._text(check.get("key")),
+                    "question": cls._text(check.get("question")),
+                })
+        return missing
+
+    @classmethod
+    def _build_lightweight_enrichment_prompt(
+        cls,
+        *,
+        stock_code: str,
+        stock_name: str,
+        missing_questions: list[dict[str, str]],
+        report: Mapping[str, Any],
+        research_fusion: Mapping[str, Any],
+    ) -> str:
+        details = cls._mapping(report.get("details"))
+        dashboard = cls._mapping(report.get("dashboard"))
+        compact_dimensions = []
+        for raw_dimension in research_fusion.get("dimensions") or []:
+            dimension = cls._mapping(raw_dimension)
+            if cls._text(dimension.get("key")) not in MANDATORY_RESEARCH_DIMENSION_KEYS:
+                continue
+            compact_dimensions.append({
+                "key": dimension.get("key"),
+                "summary": dimension.get("summary"),
+                "checks": [
+                    {
+                        "key": check.get("key"),
+                        "status": check.get("status"),
+                        "answer": check.get("answer"),
+                        "value": check.get("value"),
+                        "evidence": check.get("evidence"),
+                        "sources": check.get("sources"),
+                    }
+                    for check in dimension.get("checks") or []
+                    if isinstance(check, Mapping)
+                ],
+            })
+        evidence_context = {
+            "stock_code": stock_code,
+            "stock_name": stock_name,
+            "market": cls._mapping(report.get("meta")),
+            "details": {
+                key: details.get(key)
+                for key in (
+                    "news_summary", "technical_analysis", "ma_analysis", "volume_analysis",
+                    "fundamental_analysis", "company_highlights", "sector_position", "market_sentiment",
+                )
+                if details.get(key)
+            },
+            "intelligence": cls._mapping(dashboard.get("intelligence")),
+            "data_perspective": cls._mapping(dashboard.get("data_perspective")),
+            "existing_dimensions": compact_dimensions,
+            "data_sources": list(research_fusion.get("data_sources") or [])[:20],
+        }
+        return "\n".join([
+            "你是交易风控矩阵的结构化补充器。只使用下方已取得的证据回答缺失问题，不重新分析整份报告，不调用外部工具，不补写未要求的问题。",
+            "只输出一个 JSON 对象，不要 Markdown、解释或代码围栏。格式必须是：",
+            '{"decision_matrix":{"dimensions":[{"key":"money_flow","summary":"...","checks":[{"key":"main_flow","status":"supported|risk|unknown","answer":"...","value":"...","logic":"...","evidence":["..."],"sources":["..."]}]}]}}',
+            "只有存在可验证证据时才能使用 supported 或 risk；证据不足必须使用 unknown，禁止虚构数值、日期和来源。",
+            f"缺失问题：{json.dumps(missing_questions, ensure_ascii=False, separators=(',', ':'))}",
+            f"已有证据：{json.dumps(evidence_context, ensure_ascii=False, separators=(',', ':'), default=str)}",
+        ])
+
+    @classmethod
+    def _parse_lightweight_enrichment(
+        cls,
+        text: Any,
+        missing_questions: list[dict[str, str]],
+    ) -> Optional[dict[str, Any]]:
+        raw = str(text or "").strip()
+        if not raw:
+            return None
+        fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw, flags=re.DOTALL | re.IGNORECASE)
+        if fence:
+            raw = fence.group(1).strip()
+        try:
+            payload = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return None
+        if not isinstance(payload, Mapping):
+            return None
+        matrix = cls._mapping(payload.get("decision_matrix")) or dict(payload)
+        dimensions = matrix.get("dimensions")
+        if not isinstance(dimensions, list):
+            return None
+        allowed = {
+            (cls._text(item.get("dimension")), cls._text(item.get("key")))
+            for item in missing_questions
+        }
+        filtered_dimensions = []
+        for raw_dimension in dimensions:
+            dimension = cls._mapping(raw_dimension)
+            dimension_key = cls._text(dimension.get("key"))
+            if dimension_key not in MANDATORY_RESEARCH_DIMENSION_KEYS:
+                continue
+            checks = [
+                dict(check)
+                for check in dimension.get("checks") or []
+                if isinstance(check, Mapping)
+                and (dimension_key, cls._text(check.get("key"))) in allowed
+            ]
+            if checks:
+                filtered_dimensions.append({**dimension, "key": dimension_key, "checks": checks})
+        return {"dimensions": filtered_dimensions} if filtered_dimensions else None
+
+    @classmethod
+    def _merge_decision_matrices(cls, primary: Any, enrichment: Any) -> dict[str, Any]:
+        base = cls._mapping(primary)
+        supplemental = cls._mapping(enrichment)
+
+        def dimension_map(matrix: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+            raw = matrix.get("dimensions")
+            candidates = raw if isinstance(raw, list) else []
+            return {
+                cls._text(item.get("key")): dict(item)
+                for item in candidates
+                if isinstance(item, Mapping) and cls._text(item.get("key")) in RESEARCH_DIMENSION_KEYS
+            }
+
+        primary_dimensions = dimension_map(base)
+        enrichment_dimensions = dimension_map(supplemental)
+        merged_dimensions: list[dict[str, Any]] = []
+        for key in RESEARCH_DIMENSION_KEYS:
+            original = dict(primary_dimensions.get(key) or {})
+            extra = dict(enrichment_dimensions.get(key) or {})
+            if not original and not extra:
+                continue
+            if key not in MANDATORY_RESEARCH_DIMENSION_KEYS:
+                merged_dimensions.append(original or extra)
+                continue
+            merged = {**original, **extra}
+            original_checks = {
+                cls._text(item.get("key")): dict(item)
+                for item in original.get("checks", [])
+                if isinstance(item, Mapping) and cls._text(item.get("key"))
+            }
+            extra_checks = {
+                cls._text(item.get("key")): dict(item)
+                for item in extra.get("checks", [])
+                if isinstance(item, Mapping) and cls._text(item.get("key"))
+            }
+            merged_checks = []
+            for check_key in dict.fromkeys([*original_checks, *extra_checks]):
+                original_check = original_checks.get(check_key)
+                extra_check = extra_checks.get(check_key)
+                if extra_check and extra_check.get("status") in {"supported", "risk"}:
+                    merged_checks.append(extra_check)
+                else:
+                    merged_checks.append(original_check or extra_check)
+            if merged_checks:
+                merged["checks"] = merged_checks
+            for list_key in ("evidence", "risks", "sources"):
+                merged[list_key] = cls._unique_texts([
+                    *cls._text_list(original.get(list_key)),
+                    *cls._text_list(extra.get(list_key)),
+                ])
+            merged_dimensions.append(merged)
+
+        merged_matrix = dict(base)
+        for key in ("market_regime", "conflict_resolution"):
+            if supplemental.get(key):
+                merged_matrix[key] = supplemental[key]
+        for key in ("bull_arguments", "bear_arguments", "conflicts", "risk_cross_validation", "scenarios"):
+            if not merged_matrix.get(key) and supplemental.get(key):
+                merged_matrix[key] = supplemental[key]
+        merged_matrix["dimensions"] = merged_dimensions
+        data_sources = []
+        seen_sources = set()
+        for item in [*(base.get("data_sources") or []), *(supplemental.get("data_sources") or [])]:
+            if not isinstance(item, Mapping):
+                continue
+            marker = (
+                cls._text(item.get("data_point")),
+                cls._text(item.get("source")),
+                cls._text(item.get("date")),
+                cls._text(item.get("value")),
+            )
+            if marker in seen_sources:
+                continue
+            seen_sources.add(marker)
+            data_sources.append(dict(item))
+        merged_matrix["data_sources"] = data_sources
+        return merged_matrix
 
     @staticmethod
     def _number(value: Any) -> Optional[float]:
@@ -518,7 +836,7 @@ class TradingRiskAnalysisService:
         if technical_analysis:
             return technical_analysis
         values = []
-        for label, key in (("MA5", "ma5"), ("MA10", "ma10"), ("MA20", "ma20")):
+        for label, key in (("MA5", "ma5"), ("MA10", "ma10"), ("MA20", "ma20"), ("MA60", "ma60")):
             number = cls._number(price_position.get(key))
             if number is not None:
                 values.append(f"{label}={number:.2f}")
@@ -529,8 +847,38 @@ class TradingRiskAnalysisService:
         return "技术数据不足"
 
     @classmethod
+    def _moving_average_summary(cls, price_position: Mapping[str, Any]) -> str:
+        values = []
+        for label, key in (("MA5", "ma5"), ("MA10", "ma10"), ("MA20", "ma20"), ("MA60", "ma60")):
+            number = cls._number(price_position.get(key))
+            if number is not None and number > 0:
+                values.append(f"{label}={number:.2f}")
+        status = cls._text(price_position.get("bias_status"))
+        if not values:
+            return ""
+        return "，".join(values) + (f"；{status}" if status else "")
+
+    @classmethod
+    def _volume_summary(cls, volume_context: Mapping[str, Any]) -> str:
+        values = []
+        for label, key in (("实时量比", "volume_ratio"), ("5日量比", "volume_ratio_5d"), ("换手率", "turnover_rate")):
+            number = cls._number(volume_context.get(key))
+            if number is not None:
+                suffix = "%" if key == "turnover_rate" else ""
+                values.append(f"{label}={number:.2f}{suffix}")
+        values.extend(
+            item for item in (
+                cls._text(volume_context.get("volume_status")),
+                cls._text(volume_context.get("volume_trend")),
+            ) if item
+        )
+        return "，".join(values)
+
+    @classmethod
     def _price_range(cls, value: Any) -> tuple[Optional[float], Optional[float]]:
         text = cls._text(value).replace(",", "")
+        text = re.sub(r"(?i)MA\s*\d+", "", text)
+        text = re.sub(r"\d+\s*日线", "", text)
         numbers = [float(item) for item in re.findall(r"\d+(?:\.\d+)?", text)]
         prices = [item for item in numbers if item > 0]
         if len(prices) >= 2:

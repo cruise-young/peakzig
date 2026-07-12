@@ -15,7 +15,7 @@ import logging
 import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Dict, Any, List, Tuple, Callable
 
 import litellm
@@ -145,6 +145,9 @@ def _format_trade_risk_prompt_section(portfolio_context: Any) -> str:
         "decision_instruction": template.get("decision_instruction"),
         "research_dimensions": dimensions,
     }
+    matrix_enrichment = trade_context.get("matrix_enrichment")
+    if isinstance(matrix_enrichment, dict):
+        request_context["matrix_enrichment"] = matrix_enrichment
     request_json = json.dumps(request_context, ensure_ascii=False, indent=2)
     dimension_keys = [item["key"] for item in dimensions if item["key"]]
     dimension_keys_json = json.dumps(dimension_keys, ensure_ascii=False)
@@ -159,6 +162,8 @@ def _format_trade_risk_prompt_section(portfolio_context: Any) -> str:
 ```json
 {request_json}
 ```
+
+当 `matrix_enrichment` 存在时，这是针对首轮未核验问题的自动补充轮次。必须优先使用联网搜索和可用数据工具逐项回答其中的 `missing_questions`，并在证据中写明网页来源、数据日期；仍不可得时才允许保留 `unknown`。
 
 除了标准决策仪表盘，顶层 JSON 必须增加 `decision_matrix`，并严格使用以下结构：
 
@@ -227,6 +232,7 @@ def _format_trade_risk_prompt_section(portfolio_context: Any) -> str:
 强制规则：
 - `dimensions` 必须且只能包含当前启用维度：{dimension_keys_json}，每个维度恰好一次。
 - 每个维度的 `checks` 必须逐项回答该维度 `required_questions`，key 不得缺失、重复或新增；即使数据不可得也必须保留该问题。
+- `mandatory=true` 的技术面、基本面、资金面和市场情绪是强制完整区，所有问题均为关键必填项；优先调用联网搜索和数据工具补齐，不得提前返回缺失摘要。
 - 每个答案必须包含结论、数值/单位、比较基准、推导逻辑、证据和来源。量化问题必须给出数据日期；不得只写“偏强”“尚可”等无依据形容词。
 - 数据不可得时使用 `status=unknown`，在 `answer` 中明确“未核验”，填写 `unavailable_reason`，同时把维度降为 `partial/missing`；禁止把未知写成中性事实。
 - 当前价、均线、MACD、量价、换手和入场信号归入技术/资金维度；收入利润、ROE、现金流和资产负债归入基本面。
@@ -1060,7 +1066,19 @@ def fill_chip_structure_if_needed(result: "AnalysisResult", chip_data: Any) -> N
         logger.warning("[chip_structure] Fill failed, skipping: %s", e)
 
 
-_PRICE_POS_KEYS = ("ma5", "ma10", "ma20", "bias_ma5", "bias_status", "current_price", "support_level", "resistance_level")
+_PRICE_POS_KEYS = (
+    "ma5", "ma10", "ma20", "ma60", "bias_ma5", "bias_ma10", "bias_ma20",
+    "bias_status", "current_price", "support_level", "resistance_level",
+)
+_TECHNICAL_INDICATOR_KEYS = (
+    "trend_status", "ma_alignment", "trend_strength", "macd_dif", "macd_dea",
+    "macd_bar", "macd_status", "macd_signal", "rsi_6", "rsi_12", "rsi_24",
+    "rsi_status", "rsi_signal", "buy_signal", "signal_score", "signal_reasons",
+    "risk_factors",
+)
+_VOLUME_CONTEXT_KEYS = (
+    "volume_ratio", "turnover_rate", "volume_ratio_5d", "volume_status", "volume_trend",
+)
 
 
 def fill_price_position_if_needed(
@@ -1080,14 +1098,14 @@ def fill_price_position_if_needed(
         pp = dp.get("price_position") or {}
 
         computed: Dict[str, Any] = {}
+        technical_computed: Dict[str, Any] = {}
+        volume_computed: Dict[str, Any] = {}
         if trend_result:
             tr = trend_result if isinstance(trend_result, dict) else (
                 trend_result.__dict__ if hasattr(trend_result, "__dict__") else {}
             )
-            computed["ma5"] = tr.get("ma5")
-            computed["ma10"] = tr.get("ma10")
-            computed["ma20"] = tr.get("ma20")
-            computed["bias_ma5"] = tr.get("bias_ma5")
+            for key in ("ma5", "ma10", "ma20", "ma60", "bias_ma5", "bias_ma10", "bias_ma20"):
+                computed[key] = tr.get(key)
             computed["current_price"] = tr.get("current_price")
             support_levels = tr.get("support_levels") or []
             resistance_levels = tr.get("resistance_levels") or []
@@ -1095,12 +1113,22 @@ def fill_price_position_if_needed(
                 computed["support_level"] = support_levels[0]
             if resistance_levels:
                 computed["resistance_level"] = resistance_levels[0]
+            for key in _TECHNICAL_INDICATOR_KEYS:
+                value = tr.get(key)
+                technical_computed[key] = getattr(value, "value", value)
+            for key in ("volume_ratio_5d", "volume_status", "volume_trend"):
+                value = tr.get(key)
+                volume_computed[key] = getattr(value, "value", value)
         if realtime_quote:
             rq = realtime_quote if isinstance(realtime_quote, dict) else (
-                realtime_quote.to_dict() if hasattr(realtime_quote, "to_dict") else {}
+                realtime_quote.to_dict() if hasattr(realtime_quote, "to_dict") else (
+                    realtime_quote.__dict__ if hasattr(realtime_quote, "__dict__") else {}
+                )
             )
             if _is_value_placeholder(computed.get("current_price")):
                 computed["current_price"] = rq.get("price")
+            volume_computed["volume_ratio"] = rq.get("volume_ratio")
+            volume_computed["turnover_rate"] = rq.get("turnover_rate")
 
         filled = False
         for k in _PRICE_POS_KEYS:
@@ -1110,6 +1138,20 @@ def fill_price_position_if_needed(
         if filled:
             dp["price_position"] = pp
             logger.info("[price_position] Filled placeholder fields from computed data")
+
+        for block_key, keys, values in (
+            ("technical_indicators", _TECHNICAL_INDICATOR_KEYS, technical_computed),
+            ("volume_analysis", _VOLUME_CONTEXT_KEYS, volume_computed),
+        ):
+            block = dict(dp.get(block_key) or {})
+            block_filled = False
+            for key in keys:
+                if _is_value_placeholder(block.get(key)) and not _is_value_placeholder(values.get(key)):
+                    block[key] = values[key]
+                    block_filled = True
+            if block_filled:
+                dp[block_key] = block
+                logger.info("[%s] Filled technical fields from computed data", block_key)
     except Exception as e:
         logger.warning("[price_position] Fill failed, skipping: %s", e)
 
@@ -1811,6 +1853,7 @@ class AnalysisResult:
     # ========== 决策仪表盘 (新增) ==========
     dashboard: Optional[Dict[str, Any]] = None  # 完整的决策仪表盘数据
     decision_matrix: Optional[Dict[str, Any]] = None  # 交易风控多维研究矩阵
+    intelligence_evidence: List[Dict[str, Any]] = field(default_factory=list)  # 本次联网输入的可追溯证据
 
     # ========== 走势分析 ==========
     trend_analysis: str = ""  # 走势形态分析（支撑位、压力位、趋势线等）
@@ -1875,6 +1918,7 @@ class AnalysisResult:
             'action_label': self.action_label,
             'dashboard': self.dashboard,  # 决策仪表盘数据
             'decision_matrix': self.decision_matrix,
+            'intelligence_evidence': self.intelligence_evidence,
             'trend_analysis': self.trend_analysis,
             'short_term_outlook': self.short_term_outlook,
             'medium_term_outlook': self.medium_term_outlook,

@@ -34,7 +34,7 @@ def _dimension(key: str, score: float, *, confidence: float = 80, status: str = 
     }
 
 
-def _fuse(matrix):
+def _fuse(matrix, *, technical_context=None, intelligence_evidence=None):
     return TradingDecisionFusionService().fuse(
         raw_matrix=matrix,
         template=DEFAULT_RISK_REPORT_TEMPLATE,
@@ -48,6 +48,8 @@ def _fuse(matrix):
         stop_loss=9.0,
         take_profit=12.0,
         data_quality="high",
+        technical_context=technical_context,
+        intelligence_evidence=intelligence_evidence,
     )
 
 
@@ -98,6 +100,79 @@ def test_missing_dimensions_stay_neutral_and_reduce_coverage() -> None:
     assert result["coverage"] < result["minimum_coverage"]
     assert result["gate_passed"] is False
     assert any("证据覆盖率" in reason for reason in result["gate_reasons"])
+
+
+def test_computed_daily_indicators_fill_technical_questions_without_agent_matrix() -> None:
+    result = _fuse(
+        {},
+        technical_context={
+            "price_position": {
+                "ma5": 53.79,
+                "ma10": 57.11,
+                "ma20": 60.18,
+                "ma60": 63.2,
+                "bias_status": "价格低于全部均线",
+                "support_level": 47.77,
+                "resistance_level": 53.79,
+            },
+            "technical_indicators": {
+                "macd_dif": -2.1321,
+                "macd_dea": -1.8842,
+                "macd_bar": -0.4958,
+                "macd_status": "空头",
+                "macd_signal": "DIF低于DEA，空头延续",
+            },
+            "volume_analysis": {
+                "volume_ratio": 1.2,
+                "volume_ratio_5d": 1.35,
+                "turnover_rate": 3.4,
+                "volume_status": "放量下跌",
+                "volume_trend": "成交量高于5日均量",
+            },
+        },
+    )
+
+    technical = next(item for item in result["dimensions"] if item["key"] == "technical")
+    checks = {item["key"]: item for item in technical["checks"]}
+    assert checks["moving_averages"]["status"] == "supported"
+    assert "MA60=63.20" in checks["moving_averages"]["answer"]
+    assert checks["macd"]["status"] == "supported"
+    assert "DIF=-2.1321" in checks["macd"]["answer"]
+    assert checks["volume_turnover"]["status"] == "supported"
+    assert "5日量比=1.35" in checks["volume_turnover"]["answer"]
+    assert "关键支撑 47.77" in checks["support_resistance"]["answer"]
+    assert technical["question_coverage"] == pytest.approx(85.7)
+
+
+def test_community_evidence_is_traceable_without_becoming_hard_fact() -> None:
+    result = _fuse({}, intelligence_evidence=[{
+        "dimension": "community_sentiment",
+        "title": "多空观点分歧加大",
+        "snippet": "部分投资者看好题材，另有观点担心冲高回落。",
+        "source": "淘股吧",
+        "url": "https://www.tgb.cn/a/123",
+        "published_date": "2026-07-11",
+    }])
+
+    sentiment = next(item for item in result["dimensions"] if item["key"] == "sentiment")
+    checks = {item["key"]: item for item in sentiment["checks"]}
+    assert checks["market_divergence"]["status"] == "partial"
+    assert "淘股吧" in checks["market_divergence"]["answer"]
+    assert checks["crowding"]["status"] == "partial"
+    source = next(item for item in result["data_sources"] if item["data_point"] == "社区观点")
+    assert source["url"] == "https://www.tgb.cn/a/123"
+
+
+def test_money_flow_and_sentiment_always_return_explicit_conservative_answers() -> None:
+    result = _fuse({})
+
+    for dimension_key in ("money_flow", "sentiment"):
+        dimension = next(item for item in result["dimensions"] if item["key"] == dimension_key)
+        assert len(dimension["checks"]) == len(QUESTION_BANK[dimension_key])
+        assert all(item["answer"] for item in dimension["checks"])
+        assert all(not item["answer"].startswith("未核验：") for item in dimension["checks"])
+        assert all(item["status"] != "unknown" for item in dimension["checks"])
+        assert dimension["question_coverage"] == 0
 
 
 def test_trade_risk_template_is_rendered_into_agent_prompt_contract() -> None:

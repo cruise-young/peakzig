@@ -46,7 +46,10 @@ class PricePosition(BaseModel):
     ma5: Optional[Union[int, float, str]] = None
     ma10: Optional[Union[int, float, str]] = None
     ma20: Optional[Union[int, float, str]] = None
+    ma60: Optional[Union[int, float, str]] = None
     bias_ma5: Optional[Union[int, float, str]] = None
+    bias_ma10: Optional[Union[int, float, str]] = None
+    bias_ma20: Optional[Union[int, float, str]] = None
     bias_status: Optional[str] = None
     support_level: Optional[Union[int, float, str]] = None
     resistance_level: Optional[Union[int, float, str]] = None
@@ -59,6 +62,32 @@ class VolumeAnalysis(BaseModel):
     volume_status: Optional[str] = None
     turnover_rate: Optional[Union[int, float, str]] = None
     volume_meaning: Optional[str] = None
+    volume_ratio_5d: Optional[Union[int, float, str]] = None
+    volume_trend: Optional[str] = None
+
+
+class TechnicalIndicators(BaseModel):
+    """Deterministic indicators calculated from the loaded daily bars."""
+
+    model_config = ConfigDict(extra="allow")
+
+    trend_status: Optional[str] = None
+    ma_alignment: Optional[str] = None
+    trend_strength: Optional[Union[int, float, str]] = None
+    macd_dif: Optional[Union[int, float, str]] = None
+    macd_dea: Optional[Union[int, float, str]] = None
+    macd_bar: Optional[Union[int, float, str]] = None
+    macd_status: Optional[str] = None
+    macd_signal: Optional[str] = None
+    rsi_6: Optional[Union[int, float, str]] = None
+    rsi_12: Optional[Union[int, float, str]] = None
+    rsi_24: Optional[Union[int, float, str]] = None
+    rsi_status: Optional[str] = None
+    rsi_signal: Optional[str] = None
+    buy_signal: Optional[str] = None
+    signal_score: Optional[Union[int, float, str]] = None
+    signal_reasons: Optional[List[str]] = None
+    risk_factors: Optional[List[str]] = None
 
 
 class ChipStructure(BaseModel):
@@ -76,6 +105,7 @@ class DataPerspective(BaseModel):
     trend_status: Optional[TrendStatus] = None
     price_position: Optional[PricePosition] = None
     volume_analysis: Optional[VolumeAnalysis] = None
+    technical_indicators: Optional[TechnicalIndicators] = None
     chip_structure: Optional[ChipStructure] = None
 
 

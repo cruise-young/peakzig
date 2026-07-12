@@ -5,6 +5,9 @@ from __future__ import annotations
 from typing import Any
 
 
+MANDATORY_DIMENSION_KEYS = ("technical", "fundamental", "money_flow", "sentiment")
+
+
 QUESTION_BANK: dict[str, tuple[dict[str, Any], ...]] = {
     "technical": (
         {"key": "price_and_date", "question": "当前股价、涨跌幅和行情日期是什么？", "benchmark": "必须使用本次实时或最近交易日行情", "critical": True},
@@ -90,6 +93,10 @@ def questionnaire_for_prompt(dimensions: list[dict[str, Any]]) -> list[dict[str,
         if key not in QUESTION_BANK:
             continue
         payload = dict(dimension)
-        payload["required_questions"] = [dict(item) for item in QUESTION_BANK[key]]
+        payload["mandatory"] = key in MANDATORY_DIMENSION_KEYS
+        payload["required_questions"] = [
+            {**item, "critical": True} if key in MANDATORY_DIMENSION_KEYS else dict(item)
+            for item in QUESTION_BANK[key]
+        ]
         result.append(payload)
     return result

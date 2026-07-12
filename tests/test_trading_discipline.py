@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 import peakzig.core.auth as auth
 from peakzig.api.app import create_app
 from peakzig.core.config import Config
+from peakzig.core.repositories.trading_discipline_repo import TradingDisciplineRepository
 from peakzig.core.storage import DatabaseManager
 
 
@@ -141,6 +142,62 @@ def test_evaluation_builds_visual_responsibility_chain_and_position_size(client)
         "审计责任",
     ]
     assert all(rule["status"] == "pass" for rule in payload["rules"])
+
+
+def test_requested_quantity_caps_risk_quantity_by_complete_lots(client) -> None:
+    assert client.put("/api/v1/discipline/profile", json=_profile()).status_code == 200
+    response = client.post(
+        "/api/v1/discipline/evaluate",
+        json=_candidate(requested_position_pct=None, requested_quantity=300),
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["planned_quantity"] == 300
+    assert payload["allowed_position_pct"] == 3
+    sizing_rule = next(rule for rule in payload["rules"] if rule["id"] == "position-sizing")
+    assert "申请 300 股" in sizing_rule["summary"]
+    assert "允许 300 股" in sizing_rule["summary"]
+
+    created = client.post(
+        "/api/v1/discipline/plans",
+        json=_candidate(requested_position_pct=None, requested_quantity=300),
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["plan"]["metadata"]["requested_quantity"] == 300
+
+    invalid = client.post(
+        "/api/v1/discipline/evaluate",
+        json=_candidate(requested_position_pct=None, requested_quantity=250),
+    )
+    assert invalid.status_code == 422
+
+
+def test_created_plan_marks_linked_risk_request_executed(client) -> None:
+    assert client.put("/api/v1/discipline/profile", json=_profile()).status_code == 200
+    risk_request = TradingDisciplineRepository().create_risk_request({
+        "task_id": "completed-risk-request",
+        "query_id": "completed-risk-request",
+        "trace_id": "completed-risk-request",
+        "stock_code": "600519",
+        "holding_period": "swing",
+        "emotion_state": "neutral",
+        "status": "completed",
+        "progress": 100,
+        "progress_message": "风控决策已完成",
+        "request_json": "{}",
+        "result_json": "{}",
+    })
+
+    created = client.post(
+        "/api/v1/discipline/plans",
+        json=_candidate(source_payload={"risk_request_id": risk_request.id}),
+    )
+
+    assert created.status_code == 200, created.text
+    detail = client.get(f"/api/v1/discipline/risk-requests/{risk_request.id}")
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["status"] == "executed"
+    assert detail.json()["progress_message"] == f"交易计划 #{created.json()['plan']['id']} 已执行"
 
 
 def test_emotion_state_reduces_or_blocks_new_position(client) -> None:

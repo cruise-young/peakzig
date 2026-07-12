@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -239,6 +240,8 @@ def test_agent_data_and_template_produce_scored_etf_risk_report() -> None:
     assert report["technical"]["timing"]["allows_new_position"] is True
     assert report["technical"]["daily_data_ready"] is True
     assert report["decision_sources"]["daily_data_ready"] is True
+    assert report["performance"]["total_ms"] >= 0
+    assert any(item["key"] == "primary_analysis" for item in report["performance"]["stages"])
     assert discipline.candidate.source_payload["risk_report_score"] == report["scoring"]["total_score"]
     assert any("只允许盈利加仓" in item for item in report["trade_plan"]["add_conditions"])
 
@@ -278,6 +281,77 @@ def test_missing_daily_data_is_a_hard_buy_gate() -> None:
     assert any("日线数据未进入" in item for item in report["decision"]["risk_flags"])
 
 
+def test_mandatory_dimension_gaps_trigger_lightweight_structured_enrichment() -> None:
+    class EnrichmentAnalysisService(FakeAnalysisService):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = []
+            self.generation_calls = []
+
+        def analyze_stock(self, stock_code, **kwargs):
+            payload = super().analyze_stock(stock_code, **kwargs)
+            self.calls.append(kwargs)
+            matrix = payload["report"]["decision_matrix"]
+            for dimension in matrix["dimensions"]:
+                if dimension["key"] in {"technical", "fundamental", "money_flow", "sentiment"}:
+                    dimension["checks"] = []
+            return payload
+
+        def generate_structured_text(self, prompt, **kwargs):
+            self.generation_calls.append({"prompt": prompt, **kwargs})
+            dimensions = [
+                dimension
+                for dimension in _decision_matrix()["dimensions"]
+                if dimension["key"] in {"technical", "fundamental", "money_flow", "sentiment"}
+            ]
+            return json.dumps({"decision_matrix": {"dimensions": dimensions}}, ensure_ascii=False)
+
+    analysis = EnrichmentAnalysisService()
+    service = TradingRiskAnalysisService(
+        analysis_service=analysis,
+        discipline_service=FakeDisciplineService(),
+        template_service=FakeTemplateService(),
+        now_provider=lambda: datetime(2026, 7, 11, 10, 30),
+    )
+
+    report = service.analyze(
+        stock_code="512480",
+        sector="半导体",
+        holding_period="5d",
+        emotion_state="calm",
+    )
+
+    assert len(analysis.calls) == 1
+    assert len(analysis.generation_calls) == 1
+    assert "缺失问题" in analysis.generation_calls[0]["prompt"]
+    assert analysis.generation_calls[0]["timeout_seconds"] == 60
+    assert report["research_fusion"]["mandatory_enrichment"]["attempted"] is True
+    assert report["research_fusion"]["mandatory_enrichment"]["mode"] == "lightweight_structured_retry"
+    assert report["research_fusion"]["mandatory_enrichment"]["resolved_count"] > 0
+    assert report["research_fusion"]["mandatory_question_coverage"] == 100
+
+
+def test_lightweight_enrichment_cannot_replace_non_missing_checks() -> None:
+    parsed = TradingRiskAnalysisService._parse_lightweight_enrichment(
+        json.dumps({
+            "decision_matrix": {
+                "dimensions": [{
+                    "key": "technical",
+                    "checks": [
+                        {"key": "macd", "status": "supported", "answer": "不得覆盖"},
+                        {"key": "price_and_date", "status": "supported", "answer": "允许补充"},
+                    ],
+                }],
+            },
+        }),
+        [{"dimension": "technical", "key": "price_and_date", "question": "当前价"}],
+    )
+
+    assert parsed is not None
+    checks = parsed["dimensions"][0]["checks"]
+    assert [item["key"] for item in checks] == ["price_and_date"]
+
+
 def test_trading_time_rules_gate_morning_and_afternoon_moves() -> None:
     confirmed = {"status": "confirmed", "label": "明确入场信号"}
 
@@ -311,3 +385,8 @@ def test_trading_time_rules_gate_morning_and_afternoon_moves() -> None:
     )
     assert afternoon_drop["allows_new_position"] is False
     assert "下一交易日" in afternoon_drop["action"]
+
+
+def test_price_range_ignores_moving_average_period_labels() -> None:
+    assert TradingRiskAnalysisService._price_range("5日线 53.79 元附近") == (53.79, 53.79)
+    assert TradingRiskAnalysisService._price_range("MA5 53.79 至 MA10 57.11") == (53.79, 57.11)

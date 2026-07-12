@@ -391,6 +391,14 @@ const settingsHelpZhCN: SettingsHelpMap = {
     impact: ['影响新闻检索覆盖度、时效性和 Agent/报告中的外部信息。'],
     notes: ['搜索服务可能有额度、限流和地区可用性差异。'],
   },
+  'settings.data_source.community_intelligence': {
+    title: '财经社区情报',
+    summary: '定向检索淘股吧、雪球、东方财富股吧和开盘啦，将观点作为情绪与分歧证据。',
+    usage: '公开搜索无需登录；Token 或 Cookie 仅用于只读补充匹配平台的结果正文。',
+    valueNotes: ['雪球可填写 xq_a_token 或完整 Cookie。', '淘股吧与东方财富股吧填写登录 Cookie。', '开盘啦 Token 仅用于获得授权的数据接口。'],
+    impact: ['影响市场情绪、拥挤度、多空分歧及风控报告的数据来源。'],
+    notes: ['不会发帖、点赞或关注。社区观点不能替代行情、公告和财务事实。'],
+  },
   'settings.data_source.SEARXNG_BASE_URLS': {
     title: 'SearXNG 实例地址',
     summary: '配置自建或可信 SearXNG 搜索实例。',
@@ -1567,6 +1575,14 @@ const settingsHelpEnUS: SettingsHelpMap = {
     valueNotes: ['Search results enrich news, announcements, and market context.'],
     impact: ['Affects news coverage and external information in reports or Agent flows.'],
     notes: ['Search services can differ in quota, rate limits, and regional availability.'],
+  },
+  'settings.data_source.community_intelligence': {
+    title: 'Finance Community Intelligence',
+    summary: 'Searches Taoguba, Xueqiu, Eastmoney Guba, and Kaipanla for sentiment and disagreement evidence.',
+    usage: 'Public search works without login. Tokens or cookies are only used for read-only enrichment on the matching domain.',
+    valueNotes: ['Xueqiu accepts xq_a_token or a full Cookie.', 'Taoguba and Eastmoney Guba accept login cookies.', 'Kaipanla tokens are reserved for authorized data endpoints.'],
+    impact: ['Affects sentiment, crowding, disagreement, and traceable report sources.'],
+    notes: ['No posting, liking, or following. Community opinions never replace market, filing, or financial facts.'],
   },
   'settings.data_source.SEARXNG_BASE_URLS': {
     title: 'SearXNG URLs',

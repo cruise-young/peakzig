@@ -733,6 +733,11 @@ class Config:
     longbridge_app_secret: Optional[str] = None
     longbridge_access_token: Optional[str] = None
     longbridge_oauth_client_id: Optional[str] = None
+    community_intelligence_enabled: bool = True
+    xueqiu_token: Optional[str] = None
+    taoguba_cookie: Optional[str] = None
+    eastmoney_guba_cookie: Optional[str] = None
+    kaipanla_token: Optional[str] = None
     stock_index_remote_update_enabled: bool = True
 
     # === AlphaSift optional stock screening integration ===
@@ -1650,6 +1655,14 @@ class Config:
             longbridge_app_secret=os.getenv('LONGBRIDGE_APP_SECRET') or None,
             longbridge_access_token=os.getenv('LONGBRIDGE_ACCESS_TOKEN') or None,
             longbridge_oauth_client_id=os.getenv('LONGBRIDGE_OAUTH_CLIENT_ID') or None,
+            community_intelligence_enabled=parse_env_bool(
+                os.getenv('COMMUNITY_INTELLIGENCE_ENABLED'),
+                default=True,
+            ),
+            xueqiu_token=os.getenv('XUEQIU_TOKEN') or None,
+            taoguba_cookie=os.getenv('TAOGUBA_COOKIE') or None,
+            eastmoney_guba_cookie=os.getenv('EASTMONEY_GUBA_COOKIE') or None,
+            kaipanla_token=os.getenv('KAIPANLA_TOKEN') or None,
             stock_index_remote_update_enabled=parse_env_bool(
                 os.getenv('STOCK_INDEX_REMOTE_UPDATE_ENABLED'),
                 default=True,

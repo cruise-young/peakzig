@@ -188,6 +188,10 @@ class SystemConfigService:
         "LLM_HERMES_API_KEYS",
         "LLM_HERMES_EXTRA_HEADERS",
         "LLM_USAGE_HMAC_SECRET",
+        "XUEQIU_TOKEN",
+        "TAOGUBA_COOKIE",
+        "EASTMONEY_GUBA_COOKIE",
+        "KAIPANLA_TOKEN",
     }
     _NOTIFICATION_TEST_CHANNELS: Tuple[str, ...] = (
         "wechat",

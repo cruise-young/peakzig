@@ -63,6 +63,7 @@ class TradeCandidateRequest(BaseModel):
     invalidation: Optional[str] = Field(None, max_length=2000)
     holding_period: Optional[str] = Field(None, max_length=32)
     requested_position_pct: Optional[float] = Field(None, ge=0, le=100)
+    requested_quantity: Optional[int] = Field(None, gt=0)
     lot_size: int = Field(100, ge=1, le=1_000_000)
     data_quality_level: str = Field("medium", min_length=1, max_length=16)
     confidence: Optional[float] = Field(None, ge=0, le=1)
@@ -82,6 +83,12 @@ class TradeCandidateRequest(BaseModel):
     source_ref: Optional[str] = Field(None, max_length=128)
     source_payload: Optional[dict[str, Any]] = None
     client_key: Optional[str] = Field(None, max_length=128)
+
+    @model_validator(mode="after")
+    def validate_requested_quantity(self):
+        if self.requested_quantity is not None and self.requested_quantity % self.lot_size != 0:
+            raise ValueError("requested quantity must be a multiple of lot size")
+        return self
 
 
 class DisciplineBatchEvaluateRequest(BaseModel):
@@ -349,6 +356,7 @@ class TradingRiskAnalysisResponse(BaseModel):
 
 class TradingRiskRequestRecordResponse(BaseModel):
     id: int
+    record_id: str
     task_id: str
     query_id: Optional[str] = None
     trace_id: Optional[str] = None
@@ -362,6 +370,7 @@ class TradingRiskRequestRecordResponse(BaseModel):
         "processing",
         "cancel_requested",
         "completed",
+        "executed",
         "failed",
         "cancelled",
         "interrupted",

@@ -25,9 +25,9 @@ type NavItem = {
 };
 
 const NAV_ITEMS: NavItem[] = [
+  { key: 'discipline', labelKey: 'layout.nav.discipline', to: '/discipline', icon: ShieldCheck },
   { key: 'screening', labelKey: 'layout.nav.screening', to: '/', icon: ListFilter, exact: true },
   { key: 'chat', labelKey: 'layout.nav.chat', to: '/chat', icon: MessageSquareQuote, badge: 'completion' },
-  { key: 'discipline', labelKey: 'layout.nav.discipline', to: '/discipline', icon: ShieldCheck },
   { key: 'settings', labelKey: 'layout.nav.settings', to: '/settings', icon: Settings2 },
 ];
 

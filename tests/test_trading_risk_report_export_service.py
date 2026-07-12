@@ -89,6 +89,53 @@ def test_full_markdown_contains_auditable_report_sections() -> None:
     assert "九维问题证据覆盖率 | 88.0%" in content
     assert "MACD走势怎么样" in content
     assert "DIF 1.2 / DEA 0.9" in content
+    assert "| 维度 | 关键问题 | 结论与依据 | 状态 |" in content
+    assert "## 消息面" not in content
+    assert "## 技术结构" not in content
+
+
+def test_document_collapses_optional_dimension_without_evidence() -> None:
+    report = _report()
+    report["research_fusion"]["dimensions"].append({
+        "key": "valuation",
+        "title": "估值",
+        "data_status": "missing",
+        "checks": [{
+            "question": "当前PE是多少？",
+            "answer": "未核验",
+            "status": "unknown",
+            "value": "",
+            "evidence": [],
+            "sources": [],
+        }],
+    })
+
+    content = TradingRiskReportExportService.build_document(report)
+
+    assert "暂无可验证数据，本次不展开子问题" in content
+    assert "当前PE是多少" not in content
+
+
+def test_document_collapses_supply_chain_without_evidence() -> None:
+    report = _report()
+    report["research_fusion"]["dimensions"].append({
+        "key": "supply_chain",
+        "title": "产业链",
+        "data_status": "missing",
+        "checks": [{
+            "question": "上游供应约束如何？",
+            "answer": "未核验",
+            "status": "unknown",
+            "value": "",
+            "evidence": [],
+            "sources": [],
+        }],
+    })
+
+    content = TradingRiskReportExportService.build_document(report)
+
+    assert "| 产业链 | - | 暂无可验证数据，本次不展开子问题" in content
+    assert "上游供应约束如何" not in content
 
 
 def test_notification_uses_only_enabled_template_fields() -> None:

@@ -30,7 +30,7 @@ describe('SidebarNav', () => {
     expect(screen.getByRole('link', { name: '策略选股' })).toHaveAttribute('href', '/');
   });
 
-  it('exposes screening, ask-stock, and settings navigation', () => {
+  it('places trading risk first in the shared navigation', () => {
     render(
       <MemoryRouter initialEntries={['/']}>
         <SidebarNav />
@@ -38,7 +38,8 @@ describe('SidebarNav', () => {
     );
 
     const hrefs = screen.getAllByRole('link').map((link) => link.getAttribute('href'));
-    expect(hrefs).toEqual(['/', '/chat', '/discipline', '/settings']);
+    expect(hrefs).toEqual(['/discipline', '/', '/chat', '/settings']);
+    expect(screen.getAllByRole('link')[0]).toHaveAccessibleName('交易风控');
   });
 
   it('shows the shared completion badge only when chat completion is pending', () => {

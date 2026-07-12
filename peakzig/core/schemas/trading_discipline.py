@@ -48,6 +48,7 @@ class TradeCandidate:
     invalidation: Optional[str] = None
     holding_period: Optional[str] = None
     requested_position_pct: Optional[float] = None
+    requested_quantity: Optional[int] = None
     lot_size: int = 100
     data_quality_level: str = "medium"
     confidence: Optional[float] = None

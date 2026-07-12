@@ -15,7 +15,7 @@ if "newspaper" not in sys.modules:
     mock_np.Config = MagicMock()
     sys.modules["newspaper"] = mock_np
 
-from peakzig.core.search_service import SearchService, SearXNGSearchProvider
+from peakzig.core.search_service import SearchResponse, SearchService, SearXNGSearchProvider
 
 
 class TestSearXNGSearchProvider(unittest.TestCase):
@@ -331,6 +331,26 @@ class TestSearXNGSearchProvider(unittest.TestCase):
         self.assertEqual(mock_get.call_count, 1 + max_attempts)
         last_search_url = mock_get.call_args_list[-1][0][0]
         self.assertIn(f"https://public-{max_attempts}.example/search", last_search_url)
+
+    @patch.object(SearXNGSearchProvider, "_get_public_instances")
+    def test_public_mode_temporarily_skips_failed_instances(self, mock_instances):
+        urls = ["https://public-1.example", "https://public-2.example"]
+        mock_instances.return_value = urls
+        provider = self._create_provider(use_public_instances=True)
+        provider._do_search = MagicMock(return_value=SearchResponse(
+            query="query",
+            results=[],
+            provider="SearXNG",
+            success=False,
+            error_message="Too Many Requests",
+        ))
+
+        first = provider.search("first", max_results=5)
+        second = provider.search("second", max_results=5)
+
+        self.assertFalse(first.success)
+        self.assertFalse(second.success)
+        self.assertEqual(provider._do_search.call_count, 2)
 
     @patch("peakzig.core.search_service.requests.get")
     def test_public_mode_rotates_start_instance_across_requests(self, mock_get):

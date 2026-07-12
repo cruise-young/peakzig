@@ -62,7 +62,7 @@ from peakzig.core.utils.sniper_points import extract_sniper_points, parse_sniper
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
-CURRENT_SCHEMA_VERSION = "2026-07-11-trading-risk-requests-v1"
+CURRENT_SCHEMA_VERSION = "2026-07-12-trading-risk-record-id-v1"
 INTELLIGENCE_ITEM_NULL_SCOPE_VALUE = "__dsa_null_scope__"
 
 # SQLAlchemy ORM 基类
@@ -1075,6 +1075,7 @@ class TradingRiskRequestRecord(Base):
     __tablename__ = 'trading_risk_requests'
 
     id = Column(Integer, primary_key=True, autoincrement=True)
+    record_id = Column(String(64), unique=True, index=True)
     task_id = Column(String(64), nullable=False, unique=True, index=True)
     query_id = Column(String(64), index=True)
     trace_id = Column(String(64), index=True)
@@ -1371,6 +1372,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
             # 创建所有表
             Base.metadata.create_all(self._engine)
+            self._ensure_trading_risk_request_record_ids()
             self._ensure_llm_usage_telemetry_columns()
             self._ensure_intelligence_item_scope_values()
             self._ensure_schema_migration_record()
@@ -1572,6 +1574,51 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                             time.sleep(delay)
                         continue
                     raise
+
+    def _ensure_trading_risk_request_record_ids(self) -> None:
+        """Add and backfill stable user-facing request IDs in existing SQLite databases."""
+        if not self._is_sqlite_engine:
+            return
+        try:
+            existing = {
+                column["name"]
+                for column in inspect(self._engine).get_columns(TradingRiskRequestRecord.__tablename__)
+            }
+            with self._engine.begin() as connection:
+                if "record_id" not in existing:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE {TradingRiskRequestRecord.__tablename__} ADD COLUMN record_id VARCHAR(64)"
+                    )
+                rows = connection.execute(text(
+                    "SELECT id, stock_code, created_at, record_id "
+                    "FROM trading_risk_requests ORDER BY created_at, id"
+                )).fetchall()
+                counters: dict[str, int] = {}
+                for row in rows:
+                    created_at = row[2]
+                    if isinstance(created_at, str):
+                        created_at = datetime.fromisoformat(created_at)
+                    if not isinstance(created_at, datetime):
+                        created_at = utc_naive_now()
+                    stock_code = "".join(char for char in str(row[1] or "UNKNOWN") if char.isalnum()) or "UNKNOWN"
+                    prefix = f"{stock_code}{created_at.strftime('%Y%m%d%H%M%S')}"
+                    sequence = counters.get(prefix, 0) + 1
+                    counters[prefix] = sequence
+                    if sequence > 99:
+                        raise RuntimeError(f"too many trading risk requests for record prefix {prefix}")
+                    if row[3]:
+                        continue
+                    connection.execute(
+                        text("UPDATE trading_risk_requests SET record_id = :record_id WHERE id = :id"),
+                        {"record_id": f"{prefix}{sequence:02d}", "id": int(row[0])},
+                    )
+                connection.exec_driver_sql(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ix_trading_risk_requests_record_id "
+                    "ON trading_risk_requests (record_id)"
+                )
+        except Exception as exc:
+            logger.warning("风控请求业务编号迁移失败: %s", exc)
+            raise
 
     def _ensure_intelligence_item_scope_values(self) -> None:
         """Backfill nullable intelligence item scopes so SQLite unique keys work."""
